@@ -153,6 +153,12 @@ __global__ __launch_bounds__(256, 4) void hc_combine_norm_inject_fp16_v100_kerne
     auto h          = common::load_vec<common::Bf16x8Pack>(&h_bits);
     const auto y    = common::load_vec<common::Bf16x8Pack>(&y_bits);
     const float j   = Unit ? 1.0f : o.injection[row];
+    uint4 winj[kStreams];
+    if constexpr (HasInject) {
+#pragma unroll
+        for (int r = 0; r < kStreams; ++r)
+            winj[r] = __ldg(reinterpret_cast<const uint4*>(w_inj + r * kTotal + s * kWidth + elem));
+    }
 
     float sum = 0.0f;
 #pragma unroll
@@ -196,8 +202,7 @@ __global__ __launch_bounds__(256, 4) void hc_combine_norm_inject_fp16_v100_kerne
                            common::bf16x2_bits_to_float2(norm_u4.w)};
 #pragma unroll
         for (int r = 0; r < kStreams; ++r) {
-            const uint4 wv =
-                __ldg(reinterpret_cast<const uint4*>(w_inj + r * kTotal + s * kWidth + elem));
+            const uint4 wv  = winj[r];
             const float2 w0 = common::bf16x2_bits_to_float2(wv.x);
             const float2 w1 = common::bf16x2_bits_to_float2(wv.y);
             const float2 w2 = common::bf16x2_bits_to_float2(wv.z);
@@ -279,22 +284,22 @@ __global__ __launch_bounds__(128, 4) void hc_down_hmma_small_v100_kernel(
         *reinterpret_cast<uint4*>(dst + 8) = *reinterpret_cast<const uint4*>(h1);
     };
 
-    uint4 cw0 = __ldcs(reinterpret_cast<const uint4*>(w_row + load_col * 16));
-    uint4 cw1 = __ldcs(reinterpret_cast<const uint4*>(w_row + 64 + load_col * 16));
+    // Every K tile of this CTA's weights is requested up front (one HBM round trip).
+    uint4 cwa[kTiles], cwb[kTiles];
+#pragma unroll
+    for (int kt = 0; kt < kTiles; ++kt) {
+        cwa[kt] = __ldcs(reinterpret_cast<const uint4*>(w_row + kt * kBK + load_col * 16));
+        cwb[kt] = __ldcs(reinterpret_cast<const uint4*>(w_row + kt * kBK + 64 + load_col * 16));
+    }
 
     float c[Tiles][8]{};
     unsigned tok_max[Tiles]{};
 
+#pragma unroll
     for (int kt = 0; kt < kTiles; ++kt) {
-        decode_fp8_16(smem.w_s + load_row * kStride + load_col * 16, cw0);
-        decode_fp8_16(smem.w_s + load_row * kStride + 64 + load_col * 16, cw1);
+        decode_fp8_16(smem.w_s + load_row * kStride + load_col * 16, cwa[kt]);
+        decode_fp8_16(smem.w_s + load_row * kStride + 64 + load_col * 16, cwb[kt]);
         __syncthreads();
-
-        if (kt + 1 < kTiles) {
-            const int nk = (kt + 1) * kBK;
-            cw0          = __ldcs(reinterpret_cast<const uint4*>(w_row + nk + load_col * 16));
-            cw1          = __ldcs(reinterpret_cast<const uint4*>(w_row + nk + 64 + load_col * 16));
-        }
 
         const int k_base = warp * 32;
         const int x_vec0 = (k_block0 + kt * kBK + k_base) >> 3;
@@ -1369,9 +1374,21 @@ __global__ __launch_bounds__(128, 6) void hc_up_hmma_fused_v100_kernel(
     const unsigned half_mask = (lane < 16) ? 0x0000ffffu : 0xffff0000u;
     const int r0             = lane16 * 16;
 
+    // Down scales of this lane's 16 rows: identical for every token, read once.
+    uint2 dsc_pref[4];
+#pragma unroll
+    for (int g = 0; g < 4; ++g)
+        dsc_pref[g] = __ldg(reinterpret_cast<const uint2*>(dn_scales + r0) + g);
+
     for (int rep = 0; rep < Tiles; ++rep) {
         const int t = rep * 8 + half_id;
         if (t < count) {
+            // Issue the down sums together with the stream maxima: one L2 round trip.
+            float4 fvs[4];
+#pragma unroll
+            for (int g = 0; g < 4; ++g)
+                fvs[g] = __ldg(reinterpret_cast<const float4*>(down_sum + std::int64_t(t) * kRank +
+                                                                r0 + g * 4));
             const auto* sm    = stream_max + std::int64_t(t) * kStreams;
             const unsigned mx = max(max(sm[0], sm[1]), max(sm[2], sm[3]));
             const bool dn_fb  = (mx >= 0x4700u) || (mx != 0u && mx < 0x3d80u);
@@ -1392,12 +1409,10 @@ __global__ __launch_bounds__(128, 6) void hc_up_hmma_fused_v100_kernel(
                     ub_packed[g]      = u0 | (u1 << 16);
                 }
             } else {
-                const auto* ds = down_sum + std::int64_t(t) * kRank + r0;
-                const auto* sc = reinterpret_cast<const uint2*>(dn_scales + r0);
 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
-                    const float4 fv  = __ldg(reinterpret_cast<const float4*>(ds + g * 4));
-                    const uint2 sw2  = __ldg(sc + g);
+                    const float4 fv  = fvs[g];
+                    const uint2 sw2  = dsc_pref[g];
                     const float2 sf0 = common::bf16x2_bits_to_float2(sw2.x);
                     const float2 sf1 = common::bf16x2_bits_to_float2(sw2.y);
                     const unsigned u0 = unsigned(__bfloat16_as_ushort(
@@ -1531,24 +1546,34 @@ __global__ __launch_bounds__(128, 6) void hc_up_hmma_fused_v100_kernel(
             const int tok = e >> 3;
             const int ff  = e & 7;
             const int d   = feat0 + ff;
-            float sum     = 0.0f;
+            // All scale and stream loads issued together (one round trip per element).
+            float usc[kStreams], zv[kStreams];
 #pragma unroll
             for (int s = 0; s < kStreams; ++s) {
-                const int w_r       = s * kWidth + d;
-                const float up_sc_v = __bfloat162float(up_scales[w_r]) * 256.0f;
-                float dot           = 0.0f;
-                if (__builtin_expect(s_fb[tok] != 0u, false)) {
-                    dot = hc_up_fallback_dot(down_sum + std::int64_t(tok) * kRank,
-                                             z + std::int64_t(tok) * kTotal, dn_codes, dn_scales,
-                                             up_codes + std::int64_t(w_r) * kRank, up_sc_v,
-                                             s_dn_fb[tok] != 0u);
-                } else {
-                    const int idx = tok * 32 + s * 8 + ff;
-                    dot = (smem.sm[0][idx] + smem.sm[1][idx] + smem.sm[2][idx] + smem.sm[3][idx]) *
-                          s_inv[tok] * up_sc_v;
+                usc[s] = __bfloat162float(__ldg(up_scales + s * kWidth + d)) * 256.0f;
+                zv[s]  = __bfloat162float(z[std::int64_t(tok) * kTotal + s * kWidth + d]);
+            }
+            float sum = 0.0f;
+            if (__builtin_expect(s_fb[tok] != 0u, false)) {
+#pragma unroll 1
+                for (int s = 0; s < kStreams; ++s) {
+                    const int w_r   = s * kWidth + d;
+                    const float dot = hc_up_fallback_dot(
+                        down_sum + std::int64_t(tok) * kRank, z + std::int64_t(tok) * kTotal,
+                        dn_codes, dn_scales, up_codes + std::int64_t(w_r) * kRank, usc[s],
+                        s_dn_fb[tok] != 0u);
+                    sum = fmaf(common::sigmoid(dot), zv[s], sum);
                 }
-                const float zv = __bfloat162float(z[std::int64_t(tok) * kTotal + w_r]);
-                sum            = fmaf(common::sigmoid(dot), zv, sum);
+            } else {
+                const float inv = s_inv[tok];
+#pragma unroll
+                for (int s = 0; s < kStreams; ++s) {
+                    const int idx   = tok * 32 + s * 8 + ff;
+                    const float dot = (smem.sm[0][idx] + smem.sm[1][idx] + smem.sm[2][idx] +
+                                       smem.sm[3][idx]) *
+                                      inv * usc[s];
+                    sum = fmaf(common::sigmoid(dot), zv[s], sum);
+                }
             }
             out_x[std::int64_t(tok) * kWidth + d] = __float2bfloat16_rn(sum * 0.25f);
         }

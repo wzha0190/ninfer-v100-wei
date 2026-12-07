@@ -49,7 +49,8 @@ void dispatch_prepared_small(Operands p, Output output, Epilogue epilogue,
             if constexpr (std::is_same_v<Operands, VoltaPackedFp8>) {
                 if constexpr (Tiles == 1) {
                     if constexpr (!Paired) {
-                        if (p.rows <= 2048 && p.k >= 4096 && scratch.results != nullptr &&
+                        if (p.rows <= 2048 && p.k >= volta_splitk_min_k() &&
+                            scratch.results != nullptr &&
                             scratch.metadata != nullptr) {
                             constexpr int kSplitK     = 4;
                             const unsigned row_blocks = static_cast<unsigned>((p.rows + 31) / 32);

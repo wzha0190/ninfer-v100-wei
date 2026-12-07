@@ -3,6 +3,7 @@
 #include <cuda_runtime_api.h>
 #include "core/weight.h"
 #include <algorithm>
+#include <cstdlib>
 #include <span>
 
 namespace ninfer::ops::detail {
@@ -22,6 +23,19 @@ inline constexpr int volta_row_capacity(int rows) { return rows > 34816 ? 8192 :
 
 inline constexpr std::size_t kVoltaActivationTileBytes = 528;
 
+// Narrow-N (<= 2048 rows), T <= 8 projections with K at or above this width use the split-K
+// kernel (4 K slices) so all 80 SMs participate. Pass 4B measured K >= 1024 (GDN output
+// projections, K = 1408/1408/1280) as neutral (12.34-12.40 vs 12.36-12.43 ms/round), so
+// the default stays 4096; NINFER_SPLITK_MINK overrides it for experiments.
+inline int volta_splitk_min_k() {
+    static const int value = [] {
+        const char* v = std::getenv("NINFER_SPLITK_MINK");
+        const int parsed = v ? std::atoi(v) : 0;
+        return parsed > 0 ? parsed : 4096;
+    }();
+    return value;
+}
+
 template <class Allocator>
 VoltaLinearScratch allocate_volta_linear(Allocator& arena, int n, int k, int tokens) {
     tokens = std::min(tokens, kVoltaTokenCapacity);
@@ -32,7 +46,7 @@ VoltaLinearScratch allocate_volta_linear(Allocator& arena, int n, int k, int tok
     if (tokens >= 128) {
         out.weights = arena.alloc_bytes(std::size_t(n) * k * 2, 256).data;
         out.results = static_cast<float*>(arena.alloc_bytes(std::size_t(n) * tokens * 4, 256).data);
-    } else if (tokens <= 8 && n <= 2048 && k >= 4096) {
+    } else if (tokens <= 8 && n <= 2048 && k >= volta_splitk_min_k()) {
         out.results =
             static_cast<float*>(arena.alloc_bytes(std::size_t(n) * tokens * 4 * 4, 256).data);
     }
@@ -43,7 +57,7 @@ inline std::size_t volta_linear_capacity(int n, int k, int tokens) {
     WorkspaceLayoutBuilder layout;
     (void)allocate_volta_linear(layout, n, k, tokens);
     std::size_t peak = layout.peak_bytes(1);
-    if (tokens > 8 && tokens < 128 && n <= 2048 && k >= 4096) {
+    if (tokens > 8 && tokens < 128 && n <= 2048 && k >= volta_splitk_min_k()) {
         WorkspaceLayoutBuilder small_layout;
         (void)allocate_volta_linear(small_layout, n, k, 8);
         peak = std::max(peak, small_layout.peak_bytes(1));
