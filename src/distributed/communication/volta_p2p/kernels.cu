@@ -387,19 +387,47 @@ __global__ void k_allreduce_bf16_ll3(PeerPointers p, const std::byte* src, std::
     auto* dst16       = reinterpret_cast<std::uint16_t*>(dst);
 
     const std::size_t peer_dst_off = std::size_t(slot) * sstr + std::size_t(p.rank) * rstr;
-    for (int step = 1; step < p.world_size; ++step) {
-        const int r   = (p.rank + step) % p.world_size;
-        auto* peer_ll = reinterpret_cast<std::uint64_t*>(base[r] + peer_dst_off);
+    const std::byte* my_slot       = base[p.rank] + std::size_t(slot) * sstr;
+    if (p.world_size == 3) {
+        // 2-step unidirectional ring eliminates PCIe Gen3 bidirectional contention (1.74x @ 32 KiB).
+        const int p1 = (p.rank + 1) % 3;
+        const int p2 = (p.rank + 2) % 3;
+        auto* peer_ll1 = reinterpret_cast<std::uint64_t*>(base[p1] + peer_dst_off);
         for (std::size_t t = t0 + tid; t < t1; t += nthr) {
-            const std::size_t idx = t * 3u;
+            const std::size_t idx  = t * 3u;
             const std::uint16_t b0 = src16[idx];
             const std::uint16_t b1 = (idx + 1u < count) ? src16[idx + 1u] : 0u;
             const std::uint16_t b2 = (idx + 2u < count) ? src16[idx + 2u] : 0u;
-            put_ll3(peer_ll + t, b0, b1, b2, tag16);
+            put_ll3(peer_ll1 + t, b0, b1, b2, tag16);
+        }
+        const auto* recv_p2 =
+            reinterpret_cast<const std::uint64_t*>(my_slot + std::size_t(p2) * rstr);
+        for (std::size_t t = t0 + tid; t < t1; t += nthr) {
+            (void)take_ll3(recv_p2 + t, tag16);
+        }
+        __syncthreads();
+        auto* peer_ll2 = reinterpret_cast<std::uint64_t*>(base[p2] + peer_dst_off);
+        for (std::size_t t = t0 + tid; t < t1; t += nthr) {
+            const std::size_t idx  = t * 3u;
+            const std::uint16_t b0 = src16[idx];
+            const std::uint16_t b1 = (idx + 1u < count) ? src16[idx + 1u] : 0u;
+            const std::uint16_t b2 = (idx + 2u < count) ? src16[idx + 2u] : 0u;
+            put_ll3(peer_ll2 + t, b0, b1, b2, tag16);
+        }
+    } else {
+        for (int step = 1; step < p.world_size; ++step) {
+            const int r   = (p.rank + step) % p.world_size;
+            auto* peer_ll = reinterpret_cast<std::uint64_t*>(base[r] + peer_dst_off);
+            for (std::size_t t = t0 + tid; t < t1; t += nthr) {
+                const std::size_t idx  = t * 3u;
+                const std::uint16_t b0 = src16[idx];
+                const std::uint16_t b1 = (idx + 1u < count) ? src16[idx + 1u] : 0u;
+                const std::uint16_t b2 = (idx + 2u < count) ? src16[idx + 2u] : 0u;
+                put_ll3(peer_ll + t, b0, b1, b2, tag16);
+            }
         }
     }
 
-    const std::byte* my_slot = base[p.rank] + std::size_t(slot) * sstr;
     for (std::size_t t = t0 + tid; t < t1; t += nthr) {
         const std::size_t idx = t * 3u;
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
@@ -607,38 +635,89 @@ __global__ void k_allgather_bf16_ll3(PeerPointers p, const std::byte* src, std::
     auto* dst16       = reinterpret_cast<std::uint16_t*>(dst);
 
     const std::size_t peer_dst_off = std::size_t(slot) * sstr + std::size_t(p.rank) * rstr;
-    for (int step = 1; step < p.world_size; ++step) {
-        const int r   = (p.rank + step) % p.world_size;
-        auto* peer_ll = reinterpret_cast<std::uint64_t*>(base[r] + peer_dst_off);
+    const std::byte* my_slot       = base[p.rank] + std::size_t(slot) * sstr;
+    if (p.world_size == 3) {
+        const int p1 = (p.rank + 1) % 3;
+        const int p2 = (p.rank + 2) % 3;
+        auto* peer_ll1 = reinterpret_cast<std::uint64_t*>(base[p1] + peer_dst_off);
         for (std::size_t t = t0 + tid; t < t1; t += nthr) {
             const std::size_t idx  = t * 3u;
             const std::uint16_t b0 = src16[idx];
             const std::uint16_t b1 = (idx + 1u < count) ? src16[idx + 1u] : 0u;
             const std::uint16_t b2 = (idx + 2u < count) ? src16[idx + 2u] : 0u;
-            put_ll3(peer_ll + t, b0, b1, b2, tag16);
+            put_ll3(peer_ll1 + t, b0, b1, b2, tag16);
         }
-    }
-    if (dst + std::size_t(p.rank) * count * 2u != src) {
-        auto* my_dst = dst16 + std::size_t(p.rank) * count;
+        if (dst + std::size_t(p.rank) * count * 2u != src) {
+            auto* my_dst = dst16 + std::size_t(p.rank) * count;
+            for (std::size_t t = t0 + tid; t < t1; t += nthr) {
+                const std::size_t idx = t * 3u;
+                my_dst[idx]           = src16[idx];
+                if (idx + 1u < count) my_dst[idx + 1u] = src16[idx + 1u];
+                if (idx + 2u < count) my_dst[idx + 2u] = src16[idx + 2u];
+            }
+        }
+        const auto* recv_p2 =
+            reinterpret_cast<const std::uint64_t*>(my_slot + std::size_t(p2) * rstr);
+        auto* out_p2 = dst16 + std::size_t(p2) * count;
         for (std::size_t t = t0 + tid; t < t1; t += nthr) {
             const std::size_t idx = t * 3u;
-            my_dst[idx]           = src16[idx];
-            if (idx + 1u < count) my_dst[idx + 1u] = src16[idx + 1u];
-            if (idx + 2u < count) my_dst[idx + 2u] = src16[idx + 2u];
+            const std::uint64_t w = take_ll3(recv_p2 + t, tag16);
+            out_p2[idx]           = static_cast<std::uint16_t>(w & 0xffffu);
+            if (idx + 1u < count) out_p2[idx + 1u] = static_cast<std::uint16_t>((w >> 16) & 0xffffu);
+            if (idx + 2u < count) out_p2[idx + 2u] = static_cast<std::uint16_t>((w >> 32) & 0xffffu);
         }
-    }
-    const std::byte* my_slot = base[p.rank] + std::size_t(slot) * sstr;
-    for (int r = 0; r < p.world_size; ++r) {
-        if (r == p.rank) continue;
-        const auto* peer_ll =
-            reinterpret_cast<const std::uint64_t*>(my_slot + std::size_t(r) * rstr);
-        auto* out = dst16 + std::size_t(r) * count;
+        __syncthreads();
+        auto* peer_ll2 = reinterpret_cast<std::uint64_t*>(base[p2] + peer_dst_off);
+        for (std::size_t t = t0 + tid; t < t1; t += nthr) {
+            const std::size_t idx  = t * 3u;
+            const std::uint16_t b0 = src16[idx];
+            const std::uint16_t b1 = (idx + 1u < count) ? src16[idx + 1u] : 0u;
+            const std::uint16_t b2 = (idx + 2u < count) ? src16[idx + 2u] : 0u;
+            put_ll3(peer_ll2 + t, b0, b1, b2, tag16);
+        }
+        const auto* recv_p1 =
+            reinterpret_cast<const std::uint64_t*>(my_slot + std::size_t(p1) * rstr);
+        auto* out_p1 = dst16 + std::size_t(p1) * count;
         for (std::size_t t = t0 + tid; t < t1; t += nthr) {
             const std::size_t idx = t * 3u;
-            const std::uint64_t w = take_ll3(peer_ll + t, tag16);
-            out[idx]              = static_cast<std::uint16_t>(w & 0xffffu);
-            if (idx + 1u < count) out[idx + 1u] = static_cast<std::uint16_t>((w >> 16) & 0xffffu);
-            if (idx + 2u < count) out[idx + 2u] = static_cast<std::uint16_t>((w >> 32) & 0xffffu);
+            const std::uint64_t w = take_ll3(recv_p1 + t, tag16);
+            out_p1[idx]           = static_cast<std::uint16_t>(w & 0xffffu);
+            if (idx + 1u < count) out_p1[idx + 1u] = static_cast<std::uint16_t>((w >> 16) & 0xffffu);
+            if (idx + 2u < count) out_p1[idx + 2u] = static_cast<std::uint16_t>((w >> 32) & 0xffffu);
+        }
+    } else {
+        for (int step = 1; step < p.world_size; ++step) {
+            const int r   = (p.rank + step) % p.world_size;
+            auto* peer_ll = reinterpret_cast<std::uint64_t*>(base[r] + peer_dst_off);
+            for (std::size_t t = t0 + tid; t < t1; t += nthr) {
+                const std::size_t idx  = t * 3u;
+                const std::uint16_t b0 = src16[idx];
+                const std::uint16_t b1 = (idx + 1u < count) ? src16[idx + 1u] : 0u;
+                const std::uint16_t b2 = (idx + 2u < count) ? src16[idx + 2u] : 0u;
+                put_ll3(peer_ll + t, b0, b1, b2, tag16);
+            }
+        }
+        if (dst + std::size_t(p.rank) * count * 2u != src) {
+            auto* my_dst = dst16 + std::size_t(p.rank) * count;
+            for (std::size_t t = t0 + tid; t < t1; t += nthr) {
+                const std::size_t idx = t * 3u;
+                my_dst[idx]           = src16[idx];
+                if (idx + 1u < count) my_dst[idx + 1u] = src16[idx + 1u];
+                if (idx + 2u < count) my_dst[idx + 2u] = src16[idx + 2u];
+            }
+        }
+        for (int r = 0; r < p.world_size; ++r) {
+            if (r == p.rank) continue;
+            const auto* peer_ll =
+                reinterpret_cast<const std::uint64_t*>(my_slot + std::size_t(r) * rstr);
+            auto* out = dst16 + std::size_t(r) * count;
+            for (std::size_t t = t0 + tid; t < t1; t += nthr) {
+                const std::size_t idx = t * 3u;
+                const std::uint64_t w = take_ll3(peer_ll + t, tag16);
+                out[idx]              = static_cast<std::uint16_t>(w & 0xffffu);
+                if (idx + 1u < count) out[idx + 1u] = static_cast<std::uint16_t>((w >> 16) & 0xffffu);
+                if (idx + 2u < count) out[idx + 2u] = static_cast<std::uint16_t>((w >> 32) & 0xffffu);
+            }
         }
     }
 }

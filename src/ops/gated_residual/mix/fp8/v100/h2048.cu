@@ -1334,9 +1334,9 @@ __device__ __noinline__ float hc_up_fallback_dot(const float* __restrict__ ds,
     return dot * up_sc_val;
 }
 
-// ---------- Fused Reduce + Up + Mix (3 <= M <= 16): Persistent/Zero-Barrier Setup + HMMA.884 ----------
+// ---------- Fused Reduce + Up + Mix (3 <= M <= 16): Low-Reg Setup + HMMA.884 ----------
 template <int Tiles>
-__global__ __launch_bounds__(128, 4) void hc_up_hmma_fused_v100_kernel(
+__global__ __launch_bounds__(128, 6) void hc_up_hmma_fused_v100_kernel(
     const float* __restrict__ down_sum, const unsigned* __restrict__ stream_max,
     const __nv_bfloat16* __restrict__ z, const std::uint8_t* __restrict__ dn_codes,
     const __nv_bfloat16* __restrict__ dn_scales, const std::uint8_t* __restrict__ up_codes,
@@ -1364,60 +1364,55 @@ __global__ __launch_bounds__(128, 4) void hc_up_hmma_fused_v100_kernel(
     const int load_row = tid >> 2;
     const int load_col = tid & 3;
 
-    // Issue first tile HBM2 up_codes prefetch immediately so the half-warp u_fp16 prep hides under it.
-    const int first_feat0 = int(blockIdx.x) * 8;
-    const int first_glr   = (load_row >> 3) * kWidth + first_feat0 + (load_row & 7);
-    const auto* first_wr  = up_codes + std::int64_t(first_glr) * kRank;
-    uint4 cw0             = __ldcs(reinterpret_cast<const uint4*>(first_wr + load_col * 16));
-    uint4 cw1             = __ldcs(reinterpret_cast<const uint4*>(first_wr + 64 + load_col * 16));
-
     const int half_id        = tid >> 4; // 0..7 (1 half-warp per token)
     const int lane16         = tid & 15; // 0..15 (16 rows of kRank=256 per thread)
     const unsigned half_mask = (lane < 16) ? 0x0000ffffu : 0xffff0000u;
     const int r0             = lane16 * 16;
 
-    const uint4 sc_raw0 = __ldg(reinterpret_cast<const uint4*>(dn_scales + r0));
-    const uint4 sc_raw1 = __ldg(reinterpret_cast<const uint4*>(dn_scales + r0 + 8));
-    const unsigned sc_w[8]{sc_raw0.x, sc_raw0.y, sc_raw0.z, sc_raw0.w,
-                           sc_raw1.x, sc_raw1.y, sc_raw1.z, sc_raw1.w};
-    float dsc[16];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const float2 sf = common::bf16x2_bits_to_float2(sc_w[i]);
-        dsc[2 * i]      = sf.x * 64.0f; // 256.0f * 0.25f
-        dsc[2 * i + 1]  = sf.y * 64.0f;
-    }
-
-#pragma unroll
     for (int rep = 0; rep < Tiles; ++rep) {
         const int t = rep * 8 + half_id;
         if (t < count) {
-            const auto* sm   = stream_max + std::int64_t(t) * kStreams;
+            const auto* sm    = stream_max + std::int64_t(t) * kStreams;
             const unsigned mx = max(max(sm[0], sm[1]), max(sm[2], sm[3]));
             const bool dn_fb  = (mx >= 0x4700u) || (mx != 0u && mx < 0x3d80u);
 
-            float vals[16];
+            unsigned ub_packed[8];
+            unsigned largest = 0u;
             if (__builtin_expect(dn_fb, false)) {
+                float vals[16];
                 hc_dn_fallback_16(z + std::int64_t(t) * kTotal, dn_codes, r0, vals);
+                for (int g = 0; g < 8; ++g) {
+                    const unsigned sw = *reinterpret_cast<const unsigned*>(dn_scales + r0 + g * 2);
+                    const float2 sf   = common::bf16x2_bits_to_float2(sw);
+                    const __nv_bfloat16 b0 = __float2bfloat16_rn(common::silu(vals[2 * g] * (sf.x * 64.0f)));
+                    const __nv_bfloat16 b1 = __float2bfloat16_rn(common::silu(vals[2 * g + 1] * (sf.y * 64.0f)));
+                    const unsigned u0 = unsigned(__bfloat16_as_ushort(b0));
+                    const unsigned u1 = unsigned(__bfloat16_as_ushort(b1));
+                    largest           = max(largest, max(u0 & 0x7fffu, u1 & 0x7fffu));
+                    ub_packed[g]      = u0 | (u1 << 16);
+                }
             } else {
                 const auto* ds = down_sum + std::int64_t(t) * kRank + r0;
-                const float4 f0 = __ldg(reinterpret_cast<const float4*>(ds));
-                const float4 f1 = __ldg(reinterpret_cast<const float4*>(ds + 4));
-                const float4 f2 = __ldg(reinterpret_cast<const float4*>(ds + 8));
-                const float4 f3 = __ldg(reinterpret_cast<const float4*>(ds + 12));
-                vals[0] = f0.x; vals[1] = f0.y; vals[2] = f0.z; vals[3] = f0.w;
-                vals[4] = f1.x; vals[5] = f1.y; vals[6] = f1.z; vals[7] = f1.w;
-                vals[8] = f2.x; vals[9] = f2.y; vals[10] = f2.z; vals[11] = f2.w;
-                vals[12] = f3.x; vals[13] = f3.y; vals[14] = f3.z; vals[15] = f3.w;
-            }
-
-            __nv_bfloat16 u_bf[16];
-            unsigned largest = 0u;
+                const auto* sc = reinterpret_cast<const uint2*>(dn_scales + r0);
 #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                const __nv_bfloat16 ub = __float2bfloat16_rn(common::silu(vals[i] * dsc[i]));
-                u_bf[i]                = ub;
-                largest = max(largest, unsigned(__bfloat16_as_ushort(ub)) & 0x7fffu);
+                for (int g = 0; g < 4; ++g) {
+                    const float4 fv  = __ldg(reinterpret_cast<const float4*>(ds + g * 4));
+                    const uint2 sw2  = __ldg(sc + g);
+                    const float2 sf0 = common::bf16x2_bits_to_float2(sw2.x);
+                    const float2 sf1 = common::bf16x2_bits_to_float2(sw2.y);
+                    const unsigned u0 = unsigned(__bfloat16_as_ushort(
+                        __float2bfloat16_rn(common::silu(fv.x * (sf0.x * 64.0f)))));
+                    const unsigned u1 = unsigned(__bfloat16_as_ushort(
+                        __float2bfloat16_rn(common::silu(fv.y * (sf0.y * 64.0f)))));
+                    const unsigned u2 = unsigned(__bfloat16_as_ushort(
+                        __float2bfloat16_rn(common::silu(fv.z * (sf1.x * 64.0f)))));
+                    const unsigned u3 = unsigned(__bfloat16_as_ushort(
+                        __float2bfloat16_rn(common::silu(fv.w * (sf1.y * 64.0f)))));
+                    largest            = max(largest, max(max(u0 & 0x7fffu, u1 & 0x7fffu),
+                                                          max(u2 & 0x7fffu, u3 & 0x7fffu)));
+                    ub_packed[2 * g]     = u0 | (u1 << 16);
+                    ub_packed[2 * g + 1] = u2 | (u3 << 16);
+                }
             }
 #pragma unroll
             for (int off = 8; off > 0; off >>= 1)
@@ -1447,10 +1442,10 @@ __global__ __launch_bounds__(128, 4) void hc_up_hmma_fused_v100_kernel(
                 auto* h1 = reinterpret_cast<half2*>(&out1);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    h0[j] = __floats2half2_rn(__bfloat162float(u_bf[2 * j]) * u_scale,
-                                              __bfloat162float(u_bf[2 * j + 1]) * u_scale);
-                    h1[j] = __floats2half2_rn(__bfloat162float(u_bf[8 + 2 * j]) * u_scale,
-                                              __bfloat162float(u_bf[8 + 2 * j + 1]) * u_scale);
+                    const float2 p0 = common::bf16x2_bits_to_float2(ub_packed[j]);
+                    const float2 p1 = common::bf16x2_bits_to_float2(ub_packed[4 + j]);
+                    h0[j]           = __floats2half2_rn(p0.x * u_scale, p0.y * u_scale);
+                    h1[j]           = __floats2half2_rn(p1.x * u_scale, p1.y * u_scale);
                 }
                 u_s[t][lane16 * 2]     = out0;
                 u_s[t][lane16 * 2 + 1] = out1;
@@ -1490,10 +1485,8 @@ __global__ __launch_bounds__(128, 4) void hc_up_hmma_fused_v100_kernel(
         const int feat0      = tile * 8;
         const int g_load_row = (load_row >> 3) * kWidth + feat0 + (load_row & 7);
         const auto* w_row    = up_codes + std::int64_t(g_load_row) * kRank;
-        if (tile != int(blockIdx.x)) {
-            cw0 = __ldcs(reinterpret_cast<const uint4*>(w_row + load_col * 16));
-            cw1 = __ldcs(reinterpret_cast<const uint4*>(w_row + 64 + load_col * 16));
-        }
+        uint4 cw0            = __ldcs(reinterpret_cast<const uint4*>(w_row + load_col * 16));
+        uint4 cw1            = __ldcs(reinterpret_cast<const uint4*>(w_row + 64 + load_col * 16));
 
         float c[Tiles][8]{};
         for (int kt = 0; kt < kTiles; ++kt) {
@@ -1711,6 +1704,22 @@ void fused_launch_v100_h2048(Weights w, hc::Operands o, Tensor& x, Tensor* j, Me
             }
             CUDA_CHECK(cudaGetLastError());
 
+            static const bool carved = []() {
+                cudaFuncSetAttribute(hc_up_hmma_fused_v100_kernel<1>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared);
+                cudaFuncSetAttribute(hc_up_hmma_fused_v100_kernel<2>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared);
+                cudaFuncSetAttribute(hc_down_hmma_small_v100_kernel<1, true>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared);
+                cudaFuncSetAttribute(hc_down_hmma_small_v100_kernel<2, true>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared);
+                return true;
+            }();
+            (void)carved;
             if (cm <= 8) {
                 hc_down_hmma_small_v100_kernel<1, true>
                     <<<dim3(kRank / 32, kDownSplitSmall), 128, 0, stream>>>(

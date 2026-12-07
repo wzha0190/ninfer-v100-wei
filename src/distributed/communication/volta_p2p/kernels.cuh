@@ -11,10 +11,10 @@ namespace ninfer::distributed::volta_p2p {
 
 inline constexpr int kMaxRanks        = 8;
 inline constexpr int kTier0Blocks     = 4;  // <= 16 KiB LL/LL3 (5.30 us @ 4 KiB)
-inline constexpr int kTier1ABlocks    = 2;  // 24..40 KiB LL/LL3 (21.27 us @ 32 KiB)
+inline constexpr int kTier1ABlocks    = 4;  // 24..40 KiB LL3 2-step uni (16.8 us @ 32 KiB)
 inline constexpr int kTier1BBlocks    = 2;  // 40..512 KiB 2-step uint4 ring (37.4 us @ 64K, 50.3 us @ 128K)
 inline constexpr int kTier2Blocks     = 16; // > 256 KiB uint4 ring / RS+AG (3327 us @ 16 MiB, 10.09 GB/s)
-inline constexpr int kTotalBlocks     = kTier0Blocks + kTier1ABlocks + kTier1BBlocks + kTier2Blocks; // 16
+inline constexpr int kTotalBlocks     = kTier0Blocks + kTier1ABlocks + kTier1BBlocks + kTier2Blocks; // 26
 inline constexpr int kRawSlots        = 2;
 inline constexpr std::size_t kTier0MaxBytes  = 16ULL << 10;  // 16 KiB raw -> 32 KiB LL
 inline constexpr std::size_t kTier1AMaxBytes = 40ULL << 10;  // 40 KiB raw -> 80 KiB LL
