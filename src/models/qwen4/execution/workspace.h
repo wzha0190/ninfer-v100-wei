@@ -11,6 +11,17 @@ namespace ninfer::models::qwen4::execution {
 
 [[nodiscard]] SequenceParallelPolicy sequence_parallel_policy(std::uint32_t ranks);
 
+[[nodiscard]] inline std::int32_t qsa_exchange_padded(std::int32_t columns, std::int32_t batch,
+                                                      std::int32_t tokens, std::uint32_t ranks,
+                                                      bool replicated_qsa) {
+    if (!replicated_qsa || ranks <= 1) return columns;
+    const auto w = static_cast<std::int32_t>(ranks);
+    if (batch == 1 && tokens >= w) return ((tokens + w - 1) / w) * w;
+    if (batch >= 2) return ((batch + w - 1) / w) * w * tokens;
+    return columns;
+}
+
+
 struct WorkspacePlan {
     std::size_t prefill = 0, ordinary = 0, verify = 0, mtp = 0, history = 0, finish = 0;
     std::size_t general_bytes = 0, bytes = 0;

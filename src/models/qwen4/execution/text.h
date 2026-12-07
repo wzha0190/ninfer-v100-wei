@@ -52,6 +52,7 @@ private:
     void combine_mix(const Tensor& output, const Tensor& previous_injection,
                      const HcParameters& next, Tensor& next_injection);
     [[nodiscard]] Tensor reduce_output();
+    [[nodiscard]] QsaSlice qsa_slice() const;
     const Parameters& parameters_;
     TextExecution execution_;
     BatchView batch_;

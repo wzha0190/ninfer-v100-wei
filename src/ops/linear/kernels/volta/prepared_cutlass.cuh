@@ -86,6 +86,52 @@ __global__ void volta_decode_packed_weight(Operands p, half* weights) {
 }
 
 template <class Operands>
+__global__ void volta_decode_packed_weight_k64(Operands p, half* weights) {
+    __shared__ __align__(16) half tile[32][72];
+    const int k_blocks  = p.k / 64;
+    const int row_block = int(blockIdx.x) / k_blocks;
+    const int k_block   = int(blockIdx.x) % k_blocks;
+    const int i         = row_block * 32 * (p.k / 16) + (k_block * 4 + int(threadIdx.x) / 32) * 32 +
+                  int(threadIdx.x) % 32;
+    const int lane = i % 32, group = (i / 32) % (p.k / 16);
+    const int row = i / (32 * (p.k / 16)) * 32 + (lane / 4 % 4) * 8 + lane % 4 + (lane / 16) * 4;
+    __align__(16) half2 result[8];
+    if constexpr (volta_nvfp4_v<Operands>) {
+        const uint2 raw     = __ldg(reinterpret_cast<const uint2*>(p.codes + std::int64_t(i) * 8));
+        const unsigned code = p.scales[i];
+        const half2 scale   = volta_fp8_pair(code, code);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned word = j < 4 ? raw.x : raw.y;
+            const int shift     = j % 4;
+            const unsigned bits =
+                ((word << (12 - 4 * shift)) & 0x80008000u) |
+                (shift < 3 ? (word << (9 - 4 * shift)) & 0x0e000e00u : (word >> 3) & 0x0e000e00u);
+            result[j] = __hmul2(
+                __hmul2(*reinterpret_cast<const half2*>(&bits), __float2half2_rn(16384.f)), scale);
+        }
+    } else {
+        const uint4 raw   = __ldg(reinterpret_cast<const uint4*>(p.codes + std::int64_t(i) * 16));
+        const auto* words = reinterpret_cast<const unsigned*>(&raw);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            result[j] =
+                volta_fp8_pair(words[j / 2] >> (j % 2 * 16), words[j / 2] >> (j % 2 * 16 + 8));
+    }
+    auto* dst = reinterpret_cast<uint4*>(&tile[row % 32][(group % 4) * 16]);
+    dst[0]    = reinterpret_cast<const uint4*>(result)[0];
+    dst[1]    = reinterpret_cast<const uint4*>(result)[1];
+    __syncthreads();
+#pragma unroll
+    for (int item = 0; item < 2; ++item) {
+        const int linear = int(threadIdx.x) * 8 + item * 1024;
+        const int r = linear / 64, c = linear % 64;
+        *reinterpret_cast<uint4*>(weights + std::int64_t(row_block * 32 + r) * p.k + k_block * 64 +
+                                  c) = *reinterpret_cast<const uint4*>(&tile[r][c]);
+    }
+}
+
+template <class Operands>
 __device__ float volta_finish_value(Operands p, VoltaPreparedActivation prepared,
                                     const float* values, int row, int token) {
     const auto& tile = prepared.tiles[token];
@@ -242,9 +288,14 @@ void launch_volta_prepared_gemm(Operands p, Output output, Epilogue epilogue,
                                 VoltaPreparedActivation prepared, half* weight, float* values,
                                 cudaStream_t stream) {
     volta_prepare_activation<1><<<p.tokens, 128, 0, stream>>>(p.x, p.k, p.tokens, prepared);
-    if constexpr (volta_packed_v<Operands>)
-        volta_decode_packed_weight<<<(p.rows * (p.k / 16) + 255) / 256, 256, 0, stream>>>(p,
-                                                                                          weight);
+    if constexpr (volta_packed_v<Operands>) {
+        if ((p.k & 127) == 0)
+            volta_decode_packed_weight<<<(p.rows * (p.k / 16) + 255) / 256, 256, 0, stream>>>(
+                p, weight);
+        else
+            volta_decode_packed_weight_k64<<<(p.rows / 32) * (p.k / 64), 128, 0, stream>>>(
+                p, weight);
+    }
     else
         volta_decode_weight<<<(p.rows * (p.k / 8) + 255) / 256, 256, 0, stream>>>(p, weight);
     const auto run_gemm = [&]<int TileN>() {

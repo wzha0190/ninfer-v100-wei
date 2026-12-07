@@ -42,4 +42,16 @@ const SplitShape kFp8SplitN1152K2048{1152, 2048, kSplitRows<512, 512, 128>,
 const SplitShape kFp8SplitN12288K2048{12288, 2048, kSplitRows<8192, 4096>,
                                       launch<12288, 2048, 8192, 4096>,
                                       capacity<12288, 2048, 8192, 4096>};
+
+const SplitShape kFp8SplitN4608K2048{4608, 2048, kSplitRows<3072, 1536>,
+                                     launch<4608, 2048, 3072, 1536>,
+                                     capacity<4608, 2048, 3072, 1536>};
+
+const SplitShape kFp8SplitN3840K2048{3840, 2048, kSplitRows<2560, 1280>,
+                                     launch<3840, 2048, 2560, 1280>,
+                                     capacity<3840, 2048, 2560, 1280>};
+
+const SplitShape kFp8SplitN6144K2048{6144, 2048, kSplitRows<4096, 2048>,
+                                     launch<6144, 2048, 4096, 2048>,
+                                     capacity<6144, 2048, 4096, 2048>};
 } // namespace ninfer::ops::detail::linear_split

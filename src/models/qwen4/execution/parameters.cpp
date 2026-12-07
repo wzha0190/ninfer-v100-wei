@@ -91,6 +91,7 @@ public:
         expert.activation_calibration = desc.activation_calibration;
         expert.control                = linear({m.router, m.shared_score}).weight;
         expert.shared = {linear({m.shared_gate, m.shared_up}), linear({m.shared_down})};
+        expert.include_shared = true;
         if (const auto* bank = model_.resident_experts(m.bank)) {
             expert.resident = bank->view();
             expert.subset   = bank->subset();

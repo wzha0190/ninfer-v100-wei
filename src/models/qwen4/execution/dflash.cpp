@@ -221,6 +221,27 @@ void DFlashRun::finish() {
     auto& arena = execution_.workspace;
     auto scope  = arena.scope();
     const int k = dimension(c.dflash2->selector_top_k);
+    if (profile.local.size > 1) {
+        if (!execution_.parallel)
+            throw std::logic_error("Qwen4 distributed DFlash2 requires parallel execution");
+        auto hidden    = arena.alloc(DType::BF16, {residual_.ne[0], steps * batch});
+        auto projected = arena.alloc(DType::BF16, {p.selector.weight.n, steps, batch});
+        auto keys      = arena.alloc(DType::I64, {k, steps, batch});
+        auto gathered  = arena.alloc(DType::I64, {k, steps, batch, dimension(profile.local.size)});
+        ops::rmsnorm_pack_tail(residual_, p.final_norm, c.rms_norm_eps, hidden, cuda_);
+        ops::linear_topk(hidden, p.head.weight, dimension(profile.local.vocabulary_begin),
+                         dimension(profile.public_tokens), p.head.policy, keys, arena, cuda_);
+        auto flat = projected.view({projected.ne[0], steps * batch});
+        ops::linear(hidden, p.selector.weight, flat, p.selector.policy, arena, cuda_);
+        execution_.parallel->gather(keys, gathered, cuda_);
+        execution_.parallel->broadcast(projected, 0, cuda_);
+        ops::candidate_selector_path(gathered, projected, inputs_.anchors, p.predecessor_codebook,
+                                     p.successor_codebook, profile.public_tokens, inputs_.frontiers,
+                                     inputs_.sampling, outputs_.candidate_ids, outputs_.drafts,
+                                     outputs_.proposal_q, outputs_.confidences, inputs_.live_rows,
+                                     arena, cuda_);
+        return;
+    }
     auto [hidden, scores, projected] =
         finish_buffers(arena, residual_.ne[0], p.selector.weight.n, k, steps, batch);
     ops::rmsnorm_pack_tail(residual_, p.final_norm, c.rms_norm_eps, hidden, cuda_);
@@ -300,16 +321,29 @@ std::size_t draft_workspace_capacity(const ModelProfile& p, int width, int max_b
             }
         }
         for (int steps = 1; steps < width; ++steps) {
-            auto scope = arena.scope();
-            (void)finish_buffers(arena, h, p.draft->selector.n, c.dflash2->selector_top_k, steps,
-                                 b);
+            auto scope        = arena.scope();
             const auto& head  = p.draft->head;
             const int columns = steps * b;
-            scratch(arena, ops::linear_topk_workspace_capacity_bytes(head.qtype, head.n, head.k,
-                                                                     columns, columns));
-            scratch(arena, linear_workspace(p.draft->selector, columns, columns));
-            scratch(arena, ops::candidate_selector_path_workspace_capacity_bytes(
-                               ops::CandidateSelectorInput::Candidates, steps, steps, b, b));
+            if (p.local.size > 1) {
+                const int k = dimension(c.dflash2->selector_top_k);
+                (void)arena.alloc(DType::BF16, {h, columns});
+                (void)arena.alloc(DType::BF16, {p.draft->selector.n, steps, b});
+                (void)arena.alloc(DType::I64, {k, steps, b});
+                (void)arena.alloc(DType::I64, {k, steps, b, dimension(p.local.size)});
+                scratch(arena, ops::linear_topk_workspace_capacity_bytes(
+                                   head.qtype, head.n, head.k, head.policy, columns, columns));
+                scratch(arena, linear_workspace(p.draft->selector, columns, columns));
+                scratch(arena, ops::candidate_selector_path_workspace_capacity_bytes(
+                                   ops::CandidateSelectorInput::GatheredKeys, steps, steps, b, b));
+            } else {
+                (void)finish_buffers(arena, h, p.draft->selector.n, c.dflash2->selector_top_k,
+                                     steps, b);
+                scratch(arena, ops::linear_topk_workspace_capacity_bytes(head.qtype, head.n, head.k,
+                                                                         columns, columns));
+                scratch(arena, linear_workspace(p.draft->selector, columns, columns));
+                scratch(arena, ops::candidate_selector_path_workspace_capacity_bytes(
+                                   ops::CandidateSelectorInput::Candidates, steps, steps, b, b));
+            }
         }
     }
     return arena.peak_bytes();

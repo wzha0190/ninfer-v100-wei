@@ -411,3 +411,21 @@ void launch_prepare_kv_update(const QsaKvProjectionView& p, const QsaKvPreparePa
 }
 
 } // namespace ninfer::ops::detail::qsa
+
+
+namespace {
+__global__ void qsa_slice_valid_columns_kernel(const int* __restrict__ in, int begin, int count,
+                                               int* __restrict__ out) {
+    const int rem = in[0] - begin;
+    out[0]        = rem <= 0 ? 0 : (rem < count ? rem : count);
+}
+} // namespace
+
+namespace ninfer::ops {
+void qsa_slice_valid_columns(const Tensor& valid_columns, int begin, int count, Tensor& out,
+                             CudaExecutionView execution) {
+    qsa_slice_valid_columns_kernel<<<1, 1, 0, execution.stream()>>>(
+        static_cast<const int*>(valid_columns.data), begin, count, static_cast<int*>(out.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+} // namespace ninfer::ops

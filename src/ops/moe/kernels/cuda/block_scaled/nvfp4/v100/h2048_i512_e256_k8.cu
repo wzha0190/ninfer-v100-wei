@@ -21,7 +21,6 @@ namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048 {
 namespace {
 
 constexpr int H = Shape::hidden;       // 2048
-constexpr int I = Shape::intermediate; // 512
 constexpr int E = Shape::experts;      // 256
 constexpr int K = Shape::top_k;        // 8
 
@@ -140,6 +139,7 @@ __device__ __forceinline__ void decode_nvfp4_k32_to_smem(half* dst, uint4 w4, st
 
 // ---------- Decode T == 1 Direct Coalesced Vector Gate + Down ----------
 
+template <int I>
 __global__ __launch_bounds__(256) void vector_gate_t1(const __nv_bfloat16* __restrict__ x,
                                                       ExpertMatrixDeviceView gate_up_bank,
                                                       ExpertMatrixDeviceView down_bank,
@@ -191,7 +191,7 @@ __global__ __launch_bounds__(256) void vector_gate_t1(const __nv_bfloat16* __res
     if (!lane) activation[route * I + row] = common::silu(gate) * up;
 }
 
-template <int Rows, class Output>
+template <int I, int Rows, class Output>
 __global__ __launch_bounds__(K * 32) void vector_down_t1(
     const float* __restrict__ activation, ExpertMatrixDeviceView gate_up_bank,
     ExpertMatrixDeviceView down_bank, const int* __restrict__ ids,
@@ -208,20 +208,22 @@ __global__ __launch_bounds__(K * 32) void vector_down_t1(
         const int expert = ids[route];
         if (expert_active(subset, mask, gate_up_bank, down_bank, expert)) {
             const auto weight = nvfp4::resolve<true>(down_bank, expert);
-            // I = 512 => 32 groups of 16 => exact 1 group per lane!
-            const float* xp = activation + route * I + lane * 16;
-            const float4 src[4]{__ldg(reinterpret_cast<const float4*>(xp)),
-                                __ldg(reinterpret_cast<const float4*>(xp + 4)),
-                                __ldg(reinterpret_cast<const float4*>(xp + 8)),
-                                __ldg(reinterpret_cast<const float4*>(xp + 12))};
+            // I = 512 => 32 groups of 16; I = 192 => 12 groups; I = 128 => 8 groups.
+            if (lane < I / 16) {
+                const float* xp = activation + route * I + lane * 16;
+                const float4 src[4]{__ldg(reinterpret_cast<const float4*>(xp)),
+                                    __ldg(reinterpret_cast<const float4*>(xp + 4)),
+                                    __ldg(reinterpret_cast<const float4*>(xp + 8)),
+                                    __ldg(reinterpret_cast<const float4*>(xp + 12))};
 #pragma unroll
-            for (int r = 0; r < Rows; ++r) {
-                const int row   = int(blockIdx.x) * Rows + r;
-                const auto code = __ldcs(reinterpret_cast<const uint2*>(
-                    weight.codes + std::int64_t(row) * (I / 2) + lane * 8));
-                const auto sc =
-                    __ldcs(weight.scales + common::nvfp4_scale_byte_offset(row, lane, I));
-                sums[r] = dot_fp32_k16_fast(sums[r], code, sc, src);
+                for (int r = 0; r < Rows; ++r) {
+                    const int row   = int(blockIdx.x) * Rows + r;
+                    const auto code = __ldcs(reinterpret_cast<const uint2*>(
+                        weight.codes + std::int64_t(row) * (I / 2) + lane * 8));
+                    const auto sc =
+                        __ldcs(weight.scales + common::nvfp4_scale_byte_offset(row, lane, I));
+                    sums[r] = dot_fp32_k16_fast(sums[r], code, sc, src);
+                }
             }
             const float coeff = coefficients[route];
 #pragma unroll
@@ -318,6 +320,7 @@ __global__ void pack_routes(const int* __restrict__ ids, ExpertSubsetKind subset
 
 // ---------- Grouped Decode 2 <= T <= 64 (100%-coalesced 64B K_TILE=128 SMEM-staged Volta HMMA.884) ----------
 
+template <int I>
 __device__ __noinline__ float2 gate_up_fallback_bf16(const __nv_bfloat16* __restrict__ x_bf16,
                                                      int tok, nvfp4::Matrix weight, int out_r) {
     const auto* xb = x_bf16 + std::int64_t(tok) * H;
@@ -338,6 +341,7 @@ __device__ __noinline__ float2 gate_up_fallback_bf16(const __nv_bfloat16* __rest
                        scale_by_divisor(u_acc, 1.0f, weight.divisor));
 }
 
+template <int I>
 __device__ __noinline__ float down_fallback_fp32(const float* __restrict__ prod_fp32, int packed,
                                                  nvfp4::Matrix weight, int out_r, float coeff) {
     const float* xp = prod_fp32 + std::int64_t(packed) * I;
@@ -355,6 +359,7 @@ __device__ __noinline__ float down_fallback_fp32(const float* __restrict__ prod_
     return scale_down_val(val, 1.0f, weight.divisor, coeff);
 }
 
+template <int I>
 __global__ __launch_bounds__(128, 8) void grouped_gate_up_decode_v100(
     const __nv_bfloat16* __restrict__ x_bf16, const std::uint16_t* __restrict__ x_fp16,
     const float* __restrict__ x_scale, const std::uint8_t* __restrict__ x_fallback,
@@ -392,6 +397,7 @@ __global__ __launch_bounds__(128, 8) void grouped_gate_up_decode_v100(
     const int base_off = groups.offsets[expert] + col0;
     const int count    = min(TileCols, groups.counts[expert] - col0);
     const auto weight  = nvfp4::resolve<true>(bank, expert);
+
 
     if (tid < TileCols) {
         if (tid < count) {
@@ -462,7 +468,7 @@ __global__ __launch_bounds__(128, 8) void grouped_gate_up_decode_v100(
         const int out_r  = row_tile * 16 + row_in;
         float gate_val = 0.0f, up_val = 0.0f;
         if (__builtin_expect(s_fb[col] != 0u, false)) {
-            const float2 gu = gate_up_fallback_bf16(x_bf16, s_tokens[col], weight, out_r);
+            const float2 gu = gate_up_fallback_bf16<I>(x_bf16, s_tokens[col], weight, out_r);
             gate_val        = gu.x;
             up_val          = gu.y;
         } else {
@@ -494,6 +500,7 @@ __global__ __launch_bounds__(128, 8) void grouped_gate_up_decode_v100(
     }
 }
 
+template <int I>
 __global__ __launch_bounds__(128, 8) void grouped_down_decode_v100(
     const float* __restrict__ prod_fp32, const std::uint16_t* __restrict__ prod_fp16,
     const unsigned* __restrict__ prod_max, ExpertMatrixDeviceView bank, grouped::Groups groups,
@@ -533,6 +540,7 @@ __global__ __launch_bounds__(128, 8) void grouped_down_decode_v100(
     const int base_off = groups.offsets[expert] + col0;
     const int count    = min(TileCols, groups.counts[expert] - col0);
     const auto weight  = nvfp4::resolve<true>(bank, expert);
+
 
     if (tid < TileCols) {
         if (tid < count) {
@@ -604,7 +612,7 @@ __global__ __launch_bounds__(128, 8) void grouped_down_decode_v100(
         const int out_r  = row_tile * kBM + row_in;
         float val        = 0.0f;
         if (__builtin_expect(s_fb[col] != 0u, false)) {
-            val = down_fallback_fp32(prod_fp32, s_packed[col], weight, out_r, s_coeff[col]);
+            val = down_fallback_fp32<I>(prod_fp32, s_packed[col], weight, out_r, s_coeff[col]);
         } else {
             val = scale_down_val(smem.partial[0][e] + smem.partial[1][e], 1.0f, weight.divisor,
                                  s_coeff[col]);
@@ -615,6 +623,7 @@ __global__ __launch_bounds__(128, 8) void grouped_down_decode_v100(
 
 // ---------- Prefill Mid-Batch (65 <= T <= 512): Double-Buffered BM=128, BN=32, BK=64 ----------
 
+template <int I>
 __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn32_v100(
     const __nv_bfloat16* __restrict__ x_bf16, const std::uint16_t* __restrict__ x_fp16,
     const float* __restrict__ x_scale, const std::uint8_t* __restrict__ x_fallback,
@@ -784,6 +793,7 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn32_v100(
     }
 }
 
+template <int I>
 __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn32_v100(
     const float* __restrict__ prod_fp32, const std::uint16_t* __restrict__ prod_fp16,
     const float* __restrict__ prod_scale, const std::uint8_t* __restrict__ prod_fallback,
@@ -951,6 +961,7 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn32_v100(
 
 // ---------- Prefill Large-Batch (T > 512): BM=128, BN=64, BK=64 (2 CTAs/SM via 96 KB SMEM) ----------
 
+template <int I>
 __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn64_v100(
     const __nv_bfloat16* __restrict__ x_bf16, const std::uint16_t* __restrict__ x_fp16,
     const float* __restrict__ x_scale, const std::uint8_t* __restrict__ x_fallback,
@@ -1128,6 +1139,7 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn64_v100(
     }
 }
 
+template <int I>
 __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn64_v100(
     const float* __restrict__ prod_fp32, const std::uint16_t* __restrict__ prod_fp16,
     const float* __restrict__ prod_scale, const std::uint8_t* __restrict__ prod_fallback,
@@ -1376,13 +1388,14 @@ __device__ __forceinline__ float dot_fp8_bf16_k8(float sum, uint2 cw, uint4 xv) 
 //   blockIdx.x 0..31 : shared_gate_up (VoltaQpn HMMA.884 or RowScale fallback) -> shared_product
 //   blockIdx.x 32..64: 257-row BF16 router -> router.scores[tok * score_rows + row]
 //   blockIdx.x 65    : prepare_bf16_to_fp16 (when tokens > 1) -> x_fp16, x_scale, x_fallback
-template <bool Packed>
+template <bool Packed, int SharedI>
 __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
     const __nv_bfloat16* __restrict__ x_all, const __nv_bfloat16* __restrict__ control_w,
     VoltaPackedFp8 shared_gu, float* __restrict__ scores, __nv_bfloat16* __restrict__ shared_prod,
     std::uint16_t* __restrict__ x_fp16, float* __restrict__ x_scale,
-    std::uint8_t* __restrict__ x_fallback, int tokens) {
-    constexpr int kWarps   = 8;
+    std::uint8_t* __restrict__ x_fallback, int tokens, bool run_shared) {
+    constexpr int kWarps        = 8;
+    constexpr int kSharedBlocks = SharedI / 16;
     constexpr int kThreads = kWarps * 32;
     const int tid          = int(threadIdx.x);
     const int warp         = tid >> 5;
@@ -1393,7 +1406,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
     const auto* x = x_all + std::int64_t(tok0) * H;
 
     // Branch 3: Fused prepare_bf16_to_fp16 (1 warp per token in this 8-token chunk).
-    if (int(blockIdx.x) == 65) {
+    if (int(blockIdx.x) == kSharedBlocks + 33) {
         if (!x_fp16 || warp >= local_tokens) return;
         const int g_tok = tok0 + warp;
         const auto* row = x_all + std::int64_t(g_tok) * H;
@@ -1445,8 +1458,8 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
     }
 
     // Branch 2: 257-row BF16 router (33 CTAs x 8 warps = 264 warps -> 1 warp per control row).
-    if (int(blockIdx.x) >= 32) {
-        const int row = (int(blockIdx.x) - 32) * kWarps + warp;
+    if (int(blockIdx.x) >= kSharedBlocks) {
+        const int row = (int(blockIdx.x) - kSharedBlocks) * kWarps + warp;
         if (row >= Shape::control_rows) return;
         const auto* wrow = control_w + std::int64_t(row) * H;
         float acc[8]{};
@@ -1482,6 +1495,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
     }
 
     // Branch 1: Shared expert gate_up (32 CTAs x 16 gate/up pairs = 512 pairs).
+    if (!run_shared) return;
     if constexpr (Packed) {
         __shared__ float partial[kWarps][8 * 32];
         __shared__ unsigned s_max[kWarps][8];
@@ -1489,7 +1503,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
 
         const int qp       = (lane >> 2) & 3;
         const int r        = (lane & 3) + ((lane & 16) ? 4 : 0);
-        const int weight_r = volta_qpn_row<true>(qp * 8 + r, 2 * I);
+        const int weight_r = volta_qpn_row<true>(qp * 8 + r, 2 * SharedI);
         float c[8]{};
         unsigned tok_max = 0u;
 
@@ -1548,14 +1562,14 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
             float value = 0.0f;
 #pragma unroll
             for (int w = 0; w < kWarps; ++w) value += partial[w][e];
-            const int row = volta_qpn_row<true>(e & 31, 2 * I);
+            const int row = volta_qpn_row<true>(e & 31, 2 * SharedI);
             partial[0][e] = value * 256.0f * volta_weight_factor(shared_gu, row);
         }
         const bool any_fb = __syncthreads_or(thread_fb) != 0;
         if (__builtin_expect(any_fb, false)) {
             for (int e = warp; e < local_tokens * 32; e += kWarps) {
                 if (!s_tok_fb[e >> 5]) continue;
-                const int row  = volta_qpn_row<true>(e & 31, 2 * I);
+                const int row  = volta_qpn_row<true>(e & 31, 2 * SharedI);
                 const auto* xt = x + std::int64_t(e >> 5) * H;
                 float value    = 0.0f;
                 for (int k = lane; k < H; k += 32)
@@ -1570,7 +1584,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
             if (local < 16) {
                 const int token = tok0 + (e >> 5);
                 const int row   = int(blockIdx.x) * 16 + local;
-                shared_prod[std::int64_t(token) * I + row] =
+                shared_prod[std::int64_t(token) * SharedI + row] =
                     __float2bfloat16_rn(common::silu(partial[0][e]) * partial[0][e + 16]);
             }
         }
@@ -1580,7 +1594,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
         for (int p_idx = 0; p_idx < 2; ++p_idx) {
             const int row      = int(blockIdx.x) * 16 + warp * 2 + p_idx;
             const auto* gw_row = shared_gu.codes + std::int64_t(row) * H;
-            const auto* uw_row = shared_gu.codes + std::int64_t(row + I) * H;
+            const auto* uw_row = shared_gu.codes + std::int64_t(row + SharedI) * H;
             float g_acc[8]{}, u_acc[8]{};
             for (int vec = lane; vec < H / 8; vec += 32) {
                 const uint2 gw = __ldcs(reinterpret_cast<const uint2*>(gw_row + vec * 8));
@@ -1596,14 +1610,14 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
                 }
             }
             const float g_sc = __bfloat162float(shared_gu.scales[row]) * 256.0f;
-            const float u_sc = __bfloat162float(shared_gu.scales[row + I]) * 256.0f;
+            const float u_sc = __bfloat162float(shared_gu.scales[row + SharedI]) * 256.0f;
 #pragma unroll
             for (int t = 0; t < 8; ++t) {
                 if (t < local_tokens) {
                     const float gv = common::warp_reduce_sum(g_acc[t]) * g_sc;
                     const float uv = common::warp_reduce_sum(u_acc[t]) * u_sc;
                     if (lane == 0)
-                        shared_prod[std::int64_t(tok0 + t) * I + row] =
+                        shared_prod[std::int64_t(tok0 + t) * SharedI + row] =
                             __float2bfloat16_rn(common::silu(gv) * uv);
                 }
             }
@@ -1615,14 +1629,15 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
 //   blockIdx.x 0..63: shared_down (VoltaQpn HMMA.884 or RowScale fallback) -> shared_output
 //                     + zero routed_sum (eliminates cudaMemsetAsync)
 //   blockIdx.x 64   : fused select_experts<FixedIndices=true> + group_small (when tokens > 1)
-template <bool Packed>
+template <bool Packed, int SharedI>
 __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_kernel(
     const __nv_bfloat16* __restrict__ shared_prod_all, VoltaPackedFp8 shared_dn,
     __nv_bfloat16* __restrict__ shared_out, float* __restrict__ routed_sum,
     unsigned* __restrict__ prod_max, const float* __restrict__ scores, int* __restrict__ ids,
     float* __restrict__ alpha, float* __restrict__ beta, ExpertSubsetKind subset,
     const int* __restrict__ mask, ExpertMatrixDeviceView gate_up_bank,
-    ExpertMatrixDeviceView down_bank, TokenValidity validity, grouped::Groups groups, int tokens) {
+    ExpertMatrixDeviceView down_bank, TokenValidity validity, grouped::Groups groups, int tokens,
+    bool run_shared) {
     constexpr int kWarps   = 8;
     constexpr int kThreads = kWarps * 32;
     const int tid          = int(threadIdx.x);
@@ -1670,9 +1685,19 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
     const int tok0         = int(blockIdx.y) * 8;
     const int local_tokens = min(8, tokens - tok0);
     if (local_tokens <= 0) return;
-    const auto* x = shared_prod_all + std::int64_t(tok0) * I;
+    const auto* x = shared_prod_all + std::int64_t(tok0) * SharedI;
 
     // Branch 1: Shared expert down (64 CTAs x 32 rows = 2048 rows) + zero routed_sum.
+    if (!run_shared) {
+        if (routed_sum) {
+            for (int e = tid; e < local_tokens * 32; e += kThreads) {
+                const int token        = tok0 + (e >> 5);
+                const int row          = int(blockIdx.x) * 32 + (e & 31);
+                routed_sum[std::int64_t(token) * H + row] = 0.0f;
+            }
+        }
+        return;
+    }
     if constexpr (Packed) {
         __shared__ float partial[kWarps][8 * 32];
         __shared__ unsigned s_max[kWarps][8];
@@ -1684,32 +1709,61 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
         float c[8]{};
         unsigned tok_max = 0u;
 
-        constexpr int kChunks        = I / 16; // 32
-        constexpr int kChunksPerWarp = kChunks / kWarps; // 4 (exact 1 kBatch=4!)
-        const int begin              = warp * kChunksPerWarp;
-        const std::int64_t tile_base = volta_qpn_tile_base(weight_r, I);
+        constexpr int kChunks        = SharedI / 16; // 32 (512), 16 (256), 12 (192), 8 (128)
+        constexpr int kBase          = kChunks / kWarps;
+        constexpr int kRem           = kChunks % kWarps;
+        const int begin              = warp * kBase + (warp < kRem ? warp : kRem);
+        const int n_chunks           = kBase + (warp < kRem ? 1 : 0);
+        const std::int64_t tile_base = volta_qpn_tile_base(weight_r, SharedI);
 
         const auto* cp =
             reinterpret_cast<const uint4*>(shared_dn.codes) + tile_base + std::int64_t(begin) * 32;
-        uint4 cw[kChunksPerWarp];
+        if constexpr (kRem == 0) {
+            uint4 cw[kBase];
 #pragma unroll
-        for (int u = 0; u < kChunksPerWarp; ++u) cw[u] = __ldcs(cp + u * 32);
+            for (int u = 0; u < kBase; ++u) cw[u] = __ldcs(cp + u * 32);
 #pragma unroll
-        for (int u = 0; u < kChunksPerWarp; ++u) {
-            half2 b[8];
-            volta_decode_packed_group<VoltaPackedFp8>(cw[u], 0u, b);
-            const auto* bv = reinterpret_cast<const unsigned*>(b);
-            uint4 raw[2]{};
-            if (r < local_tokens) {
-                const auto* src = x + std::int64_t(r) * I + (begin + u) * 16;
-                raw[0]          = volta_bf16_u4_to_fp16_u4_track(
-                    __ldg(reinterpret_cast<const uint4*>(src)), tok_max);
-                raw[1] = volta_bf16_u4_to_fp16_u4_track(
-                    __ldg(reinterpret_cast<const uint4*>(src + 8)), tok_max);
+            for (int u = 0; u < kBase; ++u) {
+                half2 b[8];
+                volta_decode_packed_group<VoltaPackedFp8>(cw[u], 0u, b);
+                const auto* bv = reinterpret_cast<const unsigned*>(b);
+                uint4 raw[2]{};
+                if (r < local_tokens) {
+                    const auto* src = x + std::int64_t(r) * SharedI + (begin + u) * 16;
+                    raw[0]          = volta_bf16_u4_to_fp16_u4_track(
+                        __ldg(reinterpret_cast<const uint4*>(src)), tok_max);
+                    raw[1] = volta_bf16_u4_to_fp16_u4_track(
+                        __ldg(reinterpret_cast<const uint4*>(src + 8)), tok_max);
+                }
+                const auto* av = reinterpret_cast<const unsigned*>(raw);
+#pragma unroll
+                for (int j = 0; j < 8; j += 2) volta_qpn_mma(c, av[j], av[j + 1], bv[j], bv[j + 1]);
             }
-            const auto* av = reinterpret_cast<const unsigned*>(raw);
+        } else {
+            uint4 cw[kBase + 1];
 #pragma unroll
-            for (int j = 0; j < 8; j += 2) volta_qpn_mma(c, av[j], av[j + 1], bv[j], bv[j + 1]);
+            for (int u = 0; u < kBase + 1; ++u) {
+                if (u < n_chunks) cw[u] = __ldcs(cp + u * 32);
+            }
+#pragma unroll
+            for (int u = 0; u < kBase + 1; ++u) {
+                if (u < n_chunks) {
+                    half2 b[8];
+                    volta_decode_packed_group<VoltaPackedFp8>(cw[u], 0u, b);
+                    const auto* bv = reinterpret_cast<const unsigned*>(b);
+                    uint4 raw[2]{};
+                    if (r < local_tokens) {
+                        const auto* src = x + std::int64_t(r) * SharedI + (begin + u) * 16;
+                        raw[0]          = volta_bf16_u4_to_fp16_u4_track(
+                            __ldg(reinterpret_cast<const uint4*>(src)), tok_max);
+                        raw[1] = volta_bf16_u4_to_fp16_u4_track(
+                            __ldg(reinterpret_cast<const uint4*>(src + 8)), tok_max);
+                    }
+                    const auto* av = reinterpret_cast<const unsigned*>(raw);
+#pragma unroll
+                    for (int j = 0; j < 8; j += 2) volta_qpn_mma(c, av[j], av[j + 1], bv[j], bv[j + 1]);
+                }
+            }
         }
 
 #pragma unroll
@@ -1742,9 +1796,9 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
             for (int e = warp; e < local_tokens * 32; e += kWarps) {
                 if (!s_tok_fb[e >> 5]) continue;
                 const int row  = int(blockIdx.x) * 32 + (e & 31);
-                const auto* xt = x + std::int64_t(e >> 5) * I;
+                const auto* xt = x + std::int64_t(e >> 5) * SharedI;
                 float value    = 0.0f;
-                for (int k = lane; k < I; k += 32)
+                for (int k = lane; k < SharedI; k += 32)
                     value = fmaf(__bfloat162float(xt[k]), volta_weight(shared_dn, row, k), value);
                 value = common::warp_reduce_sum(value) * volta_weight_factor(shared_dn, row);
                 if (lane == 0) partial[0][e] = value;
@@ -1763,15 +1817,15 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
 #pragma unroll
         for (int r_idx = 0; r_idx < 4; ++r_idx) {
             const int row     = int(blockIdx.x) * 32 + warp * 4 + r_idx;
-            const auto* w_row = shared_dn.codes + std::int64_t(row) * I;
+            const auto* w_row = shared_dn.codes + std::int64_t(row) * SharedI;
             float acc[8]{};
-            for (int vec = lane; vec < I / 8; vec += 32) {
+            for (int vec = lane; vec < SharedI / 8; vec += 32) {
                 const uint2 cw = __ldcs(reinterpret_cast<const uint2*>(w_row + vec * 8));
 #pragma unroll
                 for (int t = 0; t < 8; ++t) {
                     if (t < local_tokens) {
                         const uint4 xv =
-                            __ldg(reinterpret_cast<const uint4*>(x + std::int64_t(t) * I + vec * 8));
+                            __ldg(reinterpret_cast<const uint4*>(x + std::int64_t(t) * SharedI + vec * 8));
                         acc[t] = dot_fp8_bf16_k8(acc[t], cw, xv);
                     }
                 }
@@ -1825,50 +1879,65 @@ bool launch_decode_control_shared(const Tensor& x, const MoeWeights& weights,
     const VoltaPackedFp8 gu_op{fp8_a16_operands(x, gu)};
     const VoltaPackedFp8 dn_op{fp8_a16_operands(storage.shared_product, dn)};
 
-    const dim3 grid_a(tokens > 1 ? 66u : 65u, static_cast<unsigned>(tok_blocks));
-    if (gu_packed) {
-        v100_decode_control_shared_kernel<true><<<grid_a, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const __nv_bfloat16*>(weights.control.qdata), gu_op, router.scores,
-            static_cast<__nv_bfloat16*>(storage.shared_product.data), storage.x_fp16,
-            storage.x_scale, storage.x_fallback, tokens);
-    } else {
-        v100_decode_control_shared_kernel<false><<<grid_a, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const __nv_bfloat16*>(weights.control.qdata), gu_op, router.scores,
-            static_cast<__nv_bfloat16*>(storage.shared_product.data), storage.x_fp16,
-            storage.x_scale, storage.x_fallback, tokens);
-    }
-    CUDA_CHECK(cudaGetLastError());
-
+    const int shared_i = dn.k;
+    if (shared_i != 512 && shared_i != 256 && shared_i != 192 && shared_i != 128) return false;
+    const bool run_shared = weights.include_shared;
     const dim3 grid_b(65u, static_cast<unsigned>(tok_blocks));
     float* routed_sum =
         (tokens > 1 && subset.kind != ExpertSubsetKind::None) ? storage.experts.routed_sum : nullptr;
     unsigned* prod_max = (tokens > 1 && subset.kind != ExpertSubsetKind::None)
                              ? reinterpret_cast<unsigned*>(storage.product_scale)
                              : nullptr;
-    if (dn_packed) {
-        v100_decode_select_group_shared_down_kernel<true><<<grid_b, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(storage.shared_product.data), dn_op,
-            static_cast<__nv_bfloat16*>(storage.shared_output.data), routed_sum, prod_max,
-            router.scores, static_cast<int*>(routes.ids.data),
-            static_cast<float*>(routes.coefficients.data), static_cast<float*>(coefficient.data),
-            subset.kind, static_cast<const int*>(subset.mask.data), weights.routed.bank.gate_up,
-            weights.routed.bank.down, validity, storage.experts.groups, tokens);
-    } else {
-        v100_decode_select_group_shared_down_kernel<false><<<grid_b, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(storage.shared_product.data), dn_op,
-            static_cast<__nv_bfloat16*>(storage.shared_output.data), routed_sum, prod_max,
-            router.scores, static_cast<int*>(routes.ids.data),
-            static_cast<float*>(routes.coefficients.data), static_cast<float*>(coefficient.data),
-            subset.kind, static_cast<const int*>(subset.mask.data), weights.routed.bank.gate_up,
-            weights.routed.bank.down, validity, storage.experts.groups, tokens);
-    }
+    const auto dispatch_shared = [&]<int SI>() {
+        const unsigned blocks_a = static_cast<unsigned>(SI / 16 + 33 + (tokens > 1 ? 1 : 0));
+        const dim3 grid_a(blocks_a, static_cast<unsigned>(tok_blocks));
+        if (gu_packed) {
+            v100_decode_control_shared_kernel<true, SI><<<grid_a, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const __nv_bfloat16*>(weights.control.qdata), gu_op, router.scores,
+                static_cast<__nv_bfloat16*>(storage.shared_product.data), storage.x_fp16,
+                storage.x_scale, storage.x_fallback, tokens, run_shared);
+        } else {
+            v100_decode_control_shared_kernel<false, SI><<<grid_a, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const __nv_bfloat16*>(weights.control.qdata), gu_op, router.scores,
+                static_cast<__nv_bfloat16*>(storage.shared_product.data), storage.x_fp16,
+                storage.x_scale, storage.x_fallback, tokens, run_shared);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        if (dn_packed) {
+            v100_decode_select_group_shared_down_kernel<true, SI><<<grid_b, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(storage.shared_product.data), dn_op,
+                static_cast<__nv_bfloat16*>(storage.shared_output.data), routed_sum, prod_max,
+                router.scores, static_cast<int*>(routes.ids.data),
+                static_cast<float*>(routes.coefficients.data),
+                static_cast<float*>(coefficient.data), subset.kind,
+                static_cast<const int*>(subset.mask.data), weights.routed.bank.gate_up,
+                weights.routed.bank.down, validity, storage.experts.groups, tokens, run_shared);
+        } else {
+            v100_decode_select_group_shared_down_kernel<false, SI><<<grid_b, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(storage.shared_product.data), dn_op,
+                static_cast<__nv_bfloat16*>(storage.shared_output.data), routed_sum, prod_max,
+                router.scores, static_cast<int*>(routes.ids.data),
+                static_cast<float*>(routes.coefficients.data),
+                static_cast<float*>(coefficient.data), subset.kind,
+                static_cast<const int*>(subset.mask.data), weights.routed.bank.gate_up,
+                weights.routed.bank.down, validity, storage.experts.groups, tokens, run_shared);
+        }
+    };
+    if (shared_i == 512)
+        dispatch_shared.template operator()<512>();
+    else if (shared_i == 256)
+        dispatch_shared.template operator()<256>();
+    else if (shared_i == 192)
+        dispatch_shared.template operator()<192>();
+    else
+        dispatch_shared.template operator()<128>();
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
 
-void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& experts,
+void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExperts& experts,
             const ExpertRoutes& routes, ExpertSubset subset, const ScaledSwiGLUTerm* shared,
             MoeEpilogue mode, Tensor& destination, const Storage& s, TokenValidity validity,
             CudaExecutionView execution, bool, bool shared_prepared) {
@@ -1896,123 +1965,136 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
         return;
     }
 
-    const auto* input        = static_cast<const __nv_bfloat16*>(x.data);
-    const auto* ids          = static_cast<const int*>(routes.ids.data);
-    const auto* coefficients = static_cast<const float*>(routes.coefficients.data);
-    const auto* mask         = static_cast<const int*>(subset.mask.data);
+    const auto dispatch_routed = [&]<int I>() {
+        const auto* input        = static_cast<const __nv_bfloat16*>(x.data);
+        const auto* ids          = static_cast<const int*>(routes.ids.data);
+        const auto* coefficients = static_cast<const float*>(routes.coefficients.data);
+        const auto* mask         = static_cast<const int*>(subset.mask.data);
 
-    if (tokens == kDecode) {
-        vector_gate_t1<<<dim3(I / 8, K), 256, 0, stream>>>(
-            input, experts.bank.gate_up, experts.bank.down, ids, subset.kind, mask, validity,
-            s.activation_fp32);
+        if (tokens == kDecode) {
+            vector_gate_t1<I><<<dim3(I / 8, K), 256, 0, stream>>>(
+                input, experts.bank.gate_up, experts.bank.down, ids, subset.kind, mask, validity,
+                s.activation_fp32);
+            with_output(
+                destination, mode,
+                [&](auto output) {
+                    constexpr int rows = 4;
+                    vector_down_t1<I, rows><<<dim3(H / rows, 1), K * 32, 0, stream>>>(
+                        s.activation_fp32, experts.bank.gate_up, experts.bank.down, ids,
+                        coefficients, subset.kind, mask, shared_out, shared_beta, output);
+                },
+                validity);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+
+        const int assignments = K * tokens;
+        const int cols        = job_columns(tokens);
+        const auto& g         = s.experts.groups;
+        if (!shared_prepared) {
+            if (tokens <= kSingleBlock) {
+                group_small<<<1, E, 0, stream>>>(ids, subset.kind, mask, experts.bank.gate_up,
+                                                 experts.bank.down, validity, g, assignments, cols);
+            } else {
+                CUDA_CHECK(cudaMemsetAsync(g.counts, 0, E * sizeof(int), stream));
+                count_routes<<<(assignments + E - 1) / E, E, 0, stream>>>(
+                    ids, subset.kind, mask, experts.bank.gate_up, experts.bank.down, validity,
+                    g.counts, assignments);
+                scan_routes<<<1, E, 0, stream>>>(g, cols);
+                pack_routes<<<(assignments + 255) / 256, 256, 0, stream>>>(
+                    ids, subset.kind, mask, experts.bank.gate_up, experts.bank.down, validity, g,
+                    assignments);
+            }
+
+            v100::prepare_bf16_to_fp16<H, false>
+                <<<tokens, 128, 0, stream>>>(input, s.x_fp16, s.x_scale, s.x_fallback, tokens);
+        }
+
+        const int max_jobs = std::min(assignments, assignments / cols + std::min(E, assignments));
+        unsigned* prod_max = reinterpret_cast<unsigned*>(s.product_scale);
+        if (cols == 8) {
+            if (!shared_prepared) {
+                CUDA_CHECK(cudaMemsetAsync(prod_max, 0,
+                                           std::size_t(assignments) * sizeof(unsigned), stream));
+            }
+            const int blocks = max_jobs * (I / 16);
+            grouped_gate_up_decode_v100<I><<<blocks, 128, 0, stream>>>(
+                input, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, g, s.product_fp32,
+                s.product_fp16, prod_max);
+        } else {
+            static const bool smem_configured = []() {
+                (void)cudaFuncSetAttribute(grouped_gate_up_prefill_bn32_v100<I>,
+                                           cudaFuncAttributePreferredSharedMemoryCarveout,
+                                           cudaSharedmemCarveoutMaxShared);
+                (void)cudaFuncSetAttribute(grouped_down_prefill_bn32_v100<I>,
+                                           cudaFuncAttributePreferredSharedMemoryCarveout,
+                                           cudaSharedmemCarveoutMaxShared);
+                (void)cudaFuncSetAttribute(grouped_gate_up_prefill_bn64_v100<I>,
+                                           cudaFuncAttributePreferredSharedMemoryCarveout,
+                                           cudaSharedmemCarveoutMaxShared);
+                (void)cudaFuncSetAttribute(grouped_down_prefill_bn64_v100<I>,
+                                           cudaFuncAttributePreferredSharedMemoryCarveout,
+                                           cudaSharedmemCarveoutMaxShared);
+                return true;
+            }();
+            (void)smem_configured;
+            const int blocks = std::min(max_jobs * (I / 64), execution.multiprocessor_count() * 4);
+            if (cols == 32) {
+                grouped_gate_up_prefill_bn32_v100<I><<<blocks, 256, 0, stream>>>(
+                    input, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, g,
+                    s.product_fp32);
+            } else {
+                grouped_gate_up_prefill_bn64_v100<I><<<blocks, 256, 0, stream>>>(
+                    input, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, g,
+                    s.product_fp32);
+            }
+        }
+
+        if (cols != 8) {
+            v100::prepare_fp32_to_fp16<I, false><<<assignments, 128, 0, stream>>>(
+                s.product_fp32, s.product_fp16, s.product_scale, s.product_fallback,
+                g.offsets + E);
+        }
+
+        if (!shared_prepared) {
+            CUDA_CHECK(cudaMemsetAsync(s.experts.routed_sum, 0,
+                                       std::size_t(tokens) * H * sizeof(float), stream));
+        }
+        if (cols == 8) {
+            const int blocks = max_jobs * (H / 64);
+            grouped_down_decode_v100<I><<<blocks, 128, 0, stream>>>(
+                s.product_fp32, s.product_fp16, prod_max, experts.bank.down, g, coefficients,
+                s.experts.routed_sum);
+        } else if (cols == 32) {
+            const int blocks = std::min(max_jobs * (H / 128), execution.multiprocessor_count() * 4);
+            grouped_down_prefill_bn32_v100<I><<<blocks, 256, 0, stream>>>(
+                s.product_fp32, s.product_fp16, s.product_scale, s.product_fallback,
+                experts.bank.down, g, coefficients, s.experts.routed_sum);
+        } else {
+            const int blocks = std::min(max_jobs * (H / 128), execution.multiprocessor_count() * 4);
+            grouped_down_prefill_bn64_v100<I><<<blocks, 256, 0, stream>>>(
+                s.product_fp32, s.product_fp16, s.product_scale, s.product_fallback,
+                experts.bank.down, g, coefficients, s.experts.routed_sum);
+        }
+
         with_output(
             destination, mode,
             [&](auto output) {
-                constexpr int rows = 4;
-                vector_down_t1<rows><<<dim3(H / rows, 1), K * 32, 0, stream>>>(
-                    s.activation_fp32, experts.bank.gate_up, experts.bank.down, ids, coefficients,
-                    subset.kind, mask, shared_out, shared_beta, output);
+                const int elements = tokens * H;
+                finish_routed_shared<<<(elements / 4 + 255) / 256, 256, 0, stream>>>(
+                    s.experts.routed_sum, shared_out, shared_beta, output, elements);
             },
             validity);
         CUDA_CHECK(cudaGetLastError());
-        return;
-    }
-
-    const int assignments = K * tokens;
-    const int cols        = job_columns(tokens);
-    const auto& g         = s.experts.groups;
-    if (!shared_prepared) {
-        if (tokens <= kSingleBlock) {
-            group_small<<<1, E, 0, stream>>>(ids, subset.kind, mask, experts.bank.gate_up,
-                                             experts.bank.down, validity, g, assignments, cols);
-        } else {
-            CUDA_CHECK(cudaMemsetAsync(g.counts, 0, E * sizeof(int), stream));
-            count_routes<<<(assignments + E - 1) / E, E, 0, stream>>>(
-                ids, subset.kind, mask, experts.bank.gate_up, experts.bank.down, validity, g.counts,
-                assignments);
-            scan_routes<<<1, E, 0, stream>>>(g, cols);
-            pack_routes<<<(assignments + 255) / 256, 256, 0, stream>>>(
-                ids, subset.kind, mask, experts.bank.gate_up, experts.bank.down, validity, g,
-                assignments);
-        }
-
-        v100::prepare_bf16_to_fp16<H, false>
-            <<<tokens, 128, 0, stream>>>(input, s.x_fp16, s.x_scale, s.x_fallback, tokens);
-    }
-
-    const int max_jobs = std::min(assignments, assignments / cols + std::min(E, assignments));
-    unsigned* prod_max = reinterpret_cast<unsigned*>(s.product_scale);
-    if (cols == 8) {
-        if (!shared_prepared) {
-            CUDA_CHECK(cudaMemsetAsync(prod_max, 0, std::size_t(assignments) * sizeof(unsigned),
-                                       stream));
-        }
-        const int blocks = max_jobs * (I / 16);
-        grouped_gate_up_decode_v100<<<blocks, 128, 0, stream>>>(
-            input, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, g, s.product_fp32,
-            s.product_fp16, prod_max);
-    } else {
-        static const bool smem_configured = []() {
-            (void)cudaFuncSetAttribute(grouped_gate_up_prefill_bn32_v100,
-                                       cudaFuncAttributePreferredSharedMemoryCarveout,
-                                       cudaSharedmemCarveoutMaxShared);
-            (void)cudaFuncSetAttribute(grouped_down_prefill_bn32_v100,
-                                       cudaFuncAttributePreferredSharedMemoryCarveout,
-                                       cudaSharedmemCarveoutMaxShared);
-            (void)cudaFuncSetAttribute(grouped_gate_up_prefill_bn64_v100,
-                                       cudaFuncAttributePreferredSharedMemoryCarveout,
-                                       cudaSharedmemCarveoutMaxShared);
-            (void)cudaFuncSetAttribute(grouped_down_prefill_bn64_v100,
-                                       cudaFuncAttributePreferredSharedMemoryCarveout,
-                                       cudaSharedmemCarveoutMaxShared);
-            return true;
-        }();
-        (void)smem_configured;
-        const int blocks = std::min(max_jobs * (I / 64), execution.multiprocessor_count() * 4);
-        if (cols == 32) {
-            grouped_gate_up_prefill_bn32_v100<<<blocks, 256, 0, stream>>>(
-                input, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, g, s.product_fp32);
-        } else {
-            grouped_gate_up_prefill_bn64_v100<<<blocks, 256, 0, stream>>>(
-                input, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, g, s.product_fp32);
-        }
-    }
-
-    if (cols != 8) {
-        v100::prepare_fp32_to_fp16<I, false><<<assignments, 128, 0, stream>>>(
-            s.product_fp32, s.product_fp16, s.product_scale, s.product_fallback, g.offsets + E);
-    }
-
-    if (!shared_prepared) {
-        CUDA_CHECK(cudaMemsetAsync(s.experts.routed_sum, 0, std::size_t(tokens) * H * sizeof(float),
-                                   stream));
-    }
-    if (cols == 8) {
-        const int blocks = max_jobs * (H / 64);
-        grouped_down_decode_v100<<<blocks, 128, 0, stream>>>(
-            s.product_fp32, s.product_fp16, prod_max, experts.bank.down, g, coefficients,
-            s.experts.routed_sum);
-    } else if (cols == 32) {
-        const int blocks = std::min(max_jobs * (H / 128), execution.multiprocessor_count() * 4);
-        grouped_down_prefill_bn32_v100<<<blocks, 256, 0, stream>>>(
-            s.product_fp32, s.product_fp16, s.product_scale, s.product_fallback, experts.bank.down,
-            g, coefficients, s.experts.routed_sum);
-    } else {
-        const int blocks = std::min(max_jobs * (H / 128), execution.multiprocessor_count() * 4);
-        grouped_down_prefill_bn64_v100<<<blocks, 256, 0, stream>>>(
-            s.product_fp32, s.product_fp16, s.product_scale, s.product_fallback, experts.bank.down,
-            g, coefficients, s.experts.routed_sum);
-    }
-
-    with_output(
-        destination, mode,
-        [&](auto output) {
-            const int elements = tokens * H;
-            finish_routed_shared<<<(elements / 4 + 255) / 256, 256, 0, stream>>>(
-                s.experts.routed_sum, shared_out, shared_beta, output, elements);
-        },
-        validity);
-    CUDA_CHECK(cudaGetLastError());
+    };
+    if (profile.intermediate == 512)
+        dispatch_routed.template operator()<512>();
+    else if (profile.intermediate == 192)
+        dispatch_routed.template operator()<192>();
+    else if (profile.intermediate == 128)
+        dispatch_routed.template operator()<128>();
+    else
+        throw std::invalid_argument("nvfp4_h2048: unsupported intermediate width");
 }
 
 } // namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048

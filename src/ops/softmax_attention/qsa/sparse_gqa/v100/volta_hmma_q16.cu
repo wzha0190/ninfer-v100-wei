@@ -576,8 +576,46 @@ __global__ void classify_tiles_volta(
         if (ids[i] >= 0)
             tile.blocks[base + __popc(occupied & ((1u << lane) - 1u))] = {ids[i], masks[i]};
     }
+    __syncthreads();
+    const int n_used = used;
+    if (n_used > 1) {
+        int p2 = 1;
+        while (p2 < n_used) p2 <<= 1;
+        for (int i = tid; i < p2; i += blockDim.x) {
+            if (i < n_used) {
+                const auto b = tile.blocks[i];
+                ids[i]       = b.id;
+                masks[i]     = b.membership;
+            } else {
+                ids[i]   = 0x7fffffff;
+                masks[i] = 0u;
+            }
+        }
+        __syncthreads();
+        for (int k = 2; k <= p2; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = tid; i < p2; i += blockDim.x) {
+                    const int ixj = i ^ j;
+                    if (ixj > i) {
+                        const int a_id = ids[i];
+                        const int b_id = ids[ixj];
+                        const bool asc = (i & k) == 0;
+                        if (asc ? (a_id > b_id) : (a_id < b_id)) {
+                            ids[i]             = b_id;
+                            ids[ixj]           = a_id;
+                            const unsigned a_m = masks[i];
+                            masks[i]           = masks[ixj];
+                            masks[ixj]         = a_m;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        for (int i = tid; i < n_used; i += blockDim.x) tile.blocks[i] = {ids[i], masks[i]};
+    }
     if (!tid) {
-        tile.count = used;
+        tile.count = n_used;
         tile.live  = active;
     }
 }

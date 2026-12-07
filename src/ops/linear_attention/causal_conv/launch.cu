@@ -168,6 +168,18 @@ void launch_token_parallel_split(const Tensor& x, const Tensor& weight, const Te
         launch_token_parallel_split_geometry<Indexed, 2048, 2048, 6144>(
             x, weight, conv_state_in, conv_state_out, out0, out1, out2, stream, offsets);
         return;
+    case CausalConvSplitGeometry::Rows768x768x1536:
+        launch_token_parallel_split_geometry<Indexed, 768, 768, 1536>(
+            x, weight, conv_state_in, conv_state_out, out0, out1, out2, stream, offsets);
+        return;
+    case CausalConvSplitGeometry::Rows640x640x1280:
+        launch_token_parallel_split_geometry<Indexed, 640, 640, 1280>(
+            x, weight, conv_state_in, conv_state_out, out0, out1, out2, stream, offsets);
+        return;
+    case CausalConvSplitGeometry::Rows1024x1024x2048:
+        launch_token_parallel_split_geometry<Indexed, 1024, 1024, 2048>(
+            x, weight, conv_state_in, conv_state_out, out0, out1, out2, stream, offsets);
+        return;
     }
     throw std::logic_error("causal_conv1d: unhandled split geometry");
 }
@@ -215,6 +227,18 @@ void launch_prefill_split(const Tensor& x, const Tensor& weight, const Tensor& c
         return;
     case CausalConvSplitGeometry::Rows2048x2048x6144:
         launch_prefill_split_geometry<Indexed, 2048, 2048, 6144>(
+            x, weight, conv_state_in, conv_state_out, out0, out1, out2, stream, offsets);
+        return;
+    case CausalConvSplitGeometry::Rows768x768x1536:
+        launch_prefill_split_geometry<Indexed, 768, 768, 1536>(
+            x, weight, conv_state_in, conv_state_out, out0, out1, out2, stream, offsets);
+        return;
+    case CausalConvSplitGeometry::Rows640x640x1280:
+        launch_prefill_split_geometry<Indexed, 640, 640, 1280>(
+            x, weight, conv_state_in, conv_state_out, out0, out1, out2, stream, offsets);
+        return;
+    case CausalConvSplitGeometry::Rows1024x1024x2048:
+        launch_prefill_split_geometry<Indexed, 1024, 1024, 2048>(
             x, weight, conv_state_in, conv_state_out, out0, out1, out2, stream, offsets);
         return;
     }
@@ -338,6 +362,12 @@ void launch_causal_conv_split_ragged(const Tensor& x, const Tensor& weight, cons
         return launch.template operator()<2048, 2048, 4096>();
     case CausalConvSplitGeometry::Rows2048x2048x6144:
         return launch.template operator()<2048, 2048, 6144>();
+    case CausalConvSplitGeometry::Rows768x768x1536:
+        return launch.template operator()<768, 768, 1536>();
+    case CausalConvSplitGeometry::Rows640x640x1280:
+        return launch.template operator()<640, 640, 1280>();
+    case CausalConvSplitGeometry::Rows1024x1024x2048:
+        return launch.template operator()<1024, 1024, 2048>();
     }
     throw std::logic_error("causal_conv1d: unhandled split geometry");
 }

@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "ops/linear/topk/keys/dispatch.h"
 #include "ops/linear/topk/dispatch.h"
 #include "ops/linear/common/operands.h"
@@ -28,10 +29,14 @@ void validate(const Tensor& hidden, const Weight& head, int begin, int domain, L
         detail::validate_projection_operands(hidden, head, {}, nullptr, execution, op);
         if (head.qtype == QType::MXFP8)
             (void)common::validate_mxfp8_weight(head, op);
+        else if (head.qtype == QType::FP8_E4M3FN_ROW_BF16)
+            (void)common::validate_fp8_weight(head, op);
         else if (head.ndim != 2 || head.shape[0] != head.n || head.shape[1] != head.k ||
                  head.padded_shape[0] != head.n || head.padded_shape[1] != head.k ||
-                 head.layout != QuantLayout::RowSplit || head.scale_dtype != DType::FP16 ||
-                 head.group != 64 || head.group_size != 64 || head.qhigh || head.high_plane_bytes ||
+                 (head.layout != QuantLayout::RowSplit &&
+                  !(NINFER_TARGET_V100 && head.layout == QuantLayout::VoltaQpn)) ||
+                 head.scale_dtype != DType::FP16 || head.group != 64 || head.group_size != 64 ||
+                 head.qhigh || head.high_plane_bytes ||
                  head.payload_bytes < std::uint64_t(head.n) * (head.k / 2 + head.k / 64 * 2) ||
                  !operand::aligned(head.qdata, 16) || !operand::aligned(head.scales, 4))
             throw std::invalid_argument("linear_topk keys: invalid native Q4 weight");
@@ -42,10 +47,13 @@ std::array<common::operand::Range, 4> live_ranges(const Tensor& x, const Weight&
                                                   const Tensor& keys) {
     const auto codes = std::size_t(w.n) * w.k * (w.qtype == QType::BF16 ? 2 : 1) /
                        (w.qtype == QType::Q4_G64_FP16 ? 2 : 1);
-    const auto scales = w.qtype == QType::BF16
-                            ? 0
-                            : std::size_t(w.n) * (w.k / (w.qtype == QType::MXFP8 ? 32 : 64)) *
-                                  (w.qtype == QType::MXFP8 ? 1 : 2);
+    const auto scales =
+        w.qtype == QType::BF16
+            ? 0
+            : (w.qtype == QType::FP8_E4M3FN_ROW_BF16
+                   ? std::size_t(w.n) * 2
+                   : std::size_t(w.n) * (w.k / (w.qtype == QType::MXFP8 ? 32 : 64)) *
+                         (w.qtype == QType::MXFP8 ? 1 : 2));
     return {common::operand::range(x, op), common::operand::range(keys, op),
             common::operand::range(w.qdata, codes, op),
             common::operand::range(w.scales, scales, op)};
@@ -58,10 +66,17 @@ std::size_t linear_topk_workspace_capacity_bytes(QType type, int rows, int k, Li
         throw std::invalid_argument("linear_topk keys: invalid interval");
     (void)tk::select(type, rows, k, policy, 1);
     WorkspaceLayoutBuilder layout;
+#if NINFER_TARGET_V100
+    for (int columns = std::min(first, 16); columns <= std::min(last, 16); ++columns) {
+        auto scope = layout.scope();
+        (void)tk::allocate(layout, tk::select(type, rows, k, policy, columns), rows, k, columns);
+    }
+#else
     detail::for_each_linear_topk_extent(first, last, tk::large_threshold(type), [&](int columns) {
         auto scope = layout.scope();
         (void)tk::allocate(layout, tk::select(type, rows, k, policy, columns), rows, k, columns);
     });
+#endif
     return layout.peak_bytes();
 }
 
@@ -77,8 +92,11 @@ void linear_topk(const Tensor& hidden, const Weight& head, int begin, int domain
     }
     auto flat_keys = keys.view({16, hidden.ne[1]});
     for (int first = 0; first < hidden.ne[1];) {
-        const int columns = detail::linear_topk_chunk_columns(hidden.ne[1] - first,
-                                                              tk::large_threshold(head.qtype));
+        const int columns =
+            NINFER_TARGET_V100
+                ? std::min(16, hidden.ne[1] - first)
+                : detail::linear_topk_chunk_columns(hidden.ne[1] - first,
+                                                    tk::large_threshold(head.qtype));
         const auto x      = hidden.slice(1, first, columns);
         auto out          = flat_keys.slice(1, first, columns);
         const auto plan   = tk::select(head.qtype, head.n, head.k, policy, columns);
@@ -93,9 +111,12 @@ void linear_topk(const Tensor& hidden, const Weight& head, int begin, int domain
             check(activation.scales, std::size_t(columns) * head.k / 32);
             plan.prepare(x, head, activation, execution.stream());
         }
-        const int window = plan.row_window ? plan.row_window : head.n;
+        const bool multiple_windows = plan.row_window && plan.row_window < head.n;
+        const int window            = multiple_windows ? plan.row_window : head.n;
         for (int row = 0; row < head.n; row += window) {
-            const auto weight = detail::linear_topk_rows(head, row, std::min(window, head.n - row));
+            const auto weight =
+                multiple_windows ? detail::linear_topk_rows(head, row, std::min(window, head.n - row))
+                                 : head;
             auto row_scope    = arena.scope();
             const auto work   = tk::allocate_window(arena, plan, weight.n, columns, activation);
             const auto& candidates = work.candidates;

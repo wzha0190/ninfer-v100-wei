@@ -110,8 +110,7 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
                                              std::span<const BoundWeight> weights,
                                              std::span<const moe::ExpertDescription> experts,
                                              const RankPlan& rank) {
-    if (source.config().draft && rank.size != 1)
-        throw std::invalid_argument("Qwen4 DFlash2 requires a single GPU");
+    // Distributed DFlash2 supported via sharded output_head + AllGather topk keys.
     if (rank.size > 1 && experts.size() != source.expert_banks().size())
         throw std::invalid_argument("Qwen4 local expert descriptions are incomplete");
     auto out                   = std::make_shared<ModelProfile>();

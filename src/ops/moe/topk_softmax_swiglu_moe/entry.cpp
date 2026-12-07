@@ -148,8 +148,9 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
                                           execution);
             }
             kernel::nvfp4_h2048::launch(input, p.ffn, weights.routed, storage.routes, subset,
-                                        &shared, mode, output, storage.nvfp4, token_validity,
-                                        execution, fused || plan.router.programmatic, fused);
+                                        weights.include_shared ? &shared : nullptr, mode, output,
+                                        storage.nvfp4, token_validity, execution,
+                                        fused || plan.router.programmatic, fused);
 #else
             bool fused = false;
             if (subset.kind == ExpertSubsetKind::None) {

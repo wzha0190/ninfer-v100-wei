@@ -9,10 +9,14 @@ namespace ninfer::models::qwen4::execution {
 QsaRun::QsaRun(const Tensor& input, const QsaConfig& c, const QsaParameters& p, BatchView batch,
                ops::QsaTailStateView before, std::optional<ops::QsaTailStateView> after,
                ops::QsaCacheView cache, ops::QsaRawRecordWriteView records, Tensor output,
-               MemoryArena& arena, CudaExecutionView cuda, const PackedPrefillState* packed)
+               MemoryArena& arena, CudaExecutionView cuda, const PackedPrefillState* packed,
+               QsaSlice slice)
     : input_(input), output_(output), config_(c), parameters_(p), batch_(batch), before_(before),
       after_(after), cache_(cache), records_(records), arena_(arena), cuda_(cuda), packed_(packed),
-      scope_(arena.scope()), buffers_(workspace::qsa(arena, c, batch.tokens * batch.batch)) {}
+      slice_(slice), scope_(arena.scope()),
+      buffers_(workspace::qsa(arena, c, batch.tokens * batch.batch)),
+      local_valid_(slice.mode == QsaSlice::Mode::Tokens ? arena.alloc(DType::I32, {1})
+                                                        : Tensor{}) {}
 
 void QsaRun::prepare() {
     const auto d = dimension(config_.head_dim), qh = dimension(config_.query_heads),
@@ -25,8 +29,21 @@ void QsaRun::prepare() {
     {
         auto scratch = arena_.scope();
         if (const auto* main = std::get_if<SplitQsaProjection>(&parameters_.input)) {
-            const std::array qg{buffers_.query.view({qw, m}), buffers_.gate.view({qw, m})};
-            ops::linear_split(input_, main->query_gate, qg, arena_, cuda_);
+            if (slice_.mode == QsaSlice::Mode::Tokens) {
+                const std::array qg{
+                    buffers_.query.view({qw, m}).slice(1, slice_.begin, slice_.count),
+                    buffers_.gate.view({qw, m}).slice(1, slice_.begin, slice_.count)};
+                ops::linear_split(input_.slice(1, slice_.begin, slice_.count), main->query_gate, qg,
+                                  arena_, cuda_);
+            } else if (slice_.mode == QsaSlice::Mode::Batch) {
+                const int c0 = slice_.begin * t, cn = slice_.count * t;
+                const std::array qg{buffers_.query.view({qw, m}).slice(1, c0, cn),
+                                    buffers_.gate.view({qw, m}).slice(1, c0, cn)};
+                ops::linear_split(input_.slice(1, c0, cn), main->query_gate, qg, arena_, cuda_);
+            } else {
+                const std::array qg{buffers_.query.view({qw, m}), buffers_.gate.view({qw, m})};
+                ops::linear_split(input_, main->query_gate, qg, arena_, cuda_);
+            }
         } else {
             const std::array all{buffers_.key.view({kw, m}),  buffers_.value.view({kw, m}),
                                  buffers_.index_key,          buffers_.query.view({qw, m}),
@@ -46,6 +63,9 @@ void QsaRun::prepare() {
     const ops::QsaProjectionView projected{query, buffers_.key.view({d, kh, t, b}),
                                            buffers_.value.view({d, kh, t, b}), index_query,
                                            buffers_.index_key.view({ik, t, b})};
+    if (slice_.mode == QsaSlice::Mode::Tokens)
+        ops::qsa_slice_valid_columns(packed_ ? packed_->ragged.seq_lengths : batch_.valid_columns,
+                                     slice_.begin, slice_.count, local_valid_, cuda_);
     if (packed_) {
         auto scratch = arena_.scope();
         ops::qsa_prepare_update(
@@ -67,16 +87,45 @@ void QsaRun::prepare() {
 QsaReadout QsaRun::bind_readout() const {
     const int t = batch_.tokens, b = batch_.batch, d = dimension(config_.head_dim);
     const int qh = dimension(config_.query_heads);
+    const int id = dimension(config_.index_dim), ih = dimension(config_.index_heads);
+    const int bud = dimension(config_.block_budget);
+    if (slice_.mode == QsaSlice::Mode::Tokens) {
+        return {buffers_.query.view({d, qh, t, b}).slice(2, slice_.begin, slice_.count),
+                buffers_.gate.view({d, qh, t, b}).slice(2, slice_.begin, slice_.count),
+                buffers_.index_query.view({id, ih, t, b}).slice(2, slice_.begin, slice_.count),
+                buffers_.output.view({d, qh, t, b}).slice(2, slice_.begin, slice_.count),
+                cache_.index,
+                cache_.main,
+                {batch_.positions.slice(0, slice_.begin, slice_.count), local_valid_,
+                 batch_.table_rows},
+                {buffers_.selection.view({bud, t, b}).slice(1, slice_.begin, slice_.count),
+                 buffers_.counts.view({t, b}).slice(0, slice_.begin, slice_.count)},
+                {nullptr, 0, cuda_.device()},
+                cuda_.multiprocessor_count()};
+    }
+    if (slice_.mode == QsaSlice::Mode::Batch) {
+        return {buffers_.query.view({d, qh, t, b}).slice(3, slice_.begin, slice_.count),
+                buffers_.gate.view({d, qh, t, b}).slice(3, slice_.begin, slice_.count),
+                buffers_.index_query.view({id, ih, t, b}).slice(3, slice_.begin, slice_.count),
+                buffers_.output.view({d, qh, t, b}).slice(3, slice_.begin, slice_.count),
+                cache_.index,
+                cache_.main,
+                {batch_.positions.slice(1, slice_.begin, slice_.count),
+                 batch_.valid_columns.slice(0, slice_.begin, slice_.count),
+                 batch_.table_rows.slice(0, slice_.begin, slice_.count)},
+                {buffers_.selection.view({bud, t, b}).slice(2, slice_.begin, slice_.count),
+                 buffers_.counts.view({t, b}).slice(1, slice_.begin, slice_.count)},
+                {nullptr, 0, cuda_.device()},
+                cuda_.multiprocessor_count()};
+    }
     return {buffers_.query.view({d, qh, t, b}),
             buffers_.gate.view({d, qh, t, b}),
-            buffers_.index_query.view(
-                {dimension(config_.index_dim), dimension(config_.index_heads), t, b}),
+            buffers_.index_query.view({id, ih, t, b}),
             buffers_.output.view({d, qh, t, b}),
             cache_.index,
             cache_.main,
             {batch_.positions, batch_.valid_columns, batch_.table_rows},
-            {buffers_.selection.view({dimension(config_.block_budget), t, b}),
-             buffers_.counts.view({t, b})},
+            {buffers_.selection.view({bud, t, b}), buffers_.counts.view({t, b})},
             {nullptr, 0, cuda_.device()},
             cuda_.multiprocessor_count()};
 }
@@ -135,14 +184,18 @@ void QsaReadout::execute(ops::ContextBucket bucket, MemoryArena& arena,
 }
 
 void QsaRun::finish() {
-    ops::linear(
-        buffers_.output.view({dimension(config_.query_width()), batch_.tokens * batch_.batch}),
-        parameters_.output.weight, output_, parameters_.output.policy, arena_, cuda_);
+    auto flat =
+        buffers_.output.view({dimension(config_.query_width()), batch_.tokens * batch_.batch});
+    if (slice_.mode == QsaSlice::Mode::Tokens)
+        flat = flat.slice(1, slice_.begin, slice_.count);
+    else if (slice_.mode == QsaSlice::Mode::Batch)
+        flat = flat.slice(1, slice_.begin * batch_.tokens, slice_.count * batch_.tokens);
+    ops::linear(flat, parameters_.output.weight, output_, parameters_.output.policy, arena_, cuda_);
 }
 
 void QsaRun::execute(const QsaSubmit& submit) {
     prepare();
-    if (packed_) {
+    if (packed_ && slice_.mode == QsaSlice::Mode::None) {
         const auto bucket = ops::select_context_bucket(batch_.max_visible_tokens);
         const auto call   = bind_readout();
         const ops::QsaRaggedBatchView batch{packed_->ragged, batch_.positions, batch_.table_rows};

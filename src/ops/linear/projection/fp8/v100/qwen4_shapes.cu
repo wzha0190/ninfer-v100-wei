@@ -16,4 +16,9 @@ bool never_a8(std::int32_t, std::int32_t) { return false; }
 const Fp8LinearShape kFp8N2048K2048{2048, 2048, launch_v100_fp8_a16, nullptr, never_a8};
 const Fp8LinearShape kFp8N2048K4096{2048, 4096, launch_v100_fp8_a16, nullptr, never_a8};
 const Fp8LinearShape kFp8N248320K2048{248320, 2048, launch_v100_fp8_a16, nullptr, never_a8};
+const Fp8LinearShape kFp8N2048K1536{2048, 1536, launch_v100_fp8_a16, nullptr, never_a8};
+const Fp8LinearShape kFp8N2048K1280{2048, 1280, launch_v100_fp8_a16, nullptr, never_a8};
+const Fp8LinearShape kFp8N82816K2048{82816, 2048, launch_v100_fp8_a16, nullptr, never_a8};
+const Fp8LinearShape kFp8N82688K2048{82688, 2048, launch_v100_fp8_a16, nullptr, never_a8};
+const Fp8LinearShape kFp8N124160K2048{124160, 2048, launch_v100_fp8_a16, nullptr, never_a8};
 } // namespace ninfer::ops::detail

@@ -74,6 +74,15 @@ std::vector<distributed::GroupRequirements> RankPreparation::communication_requi
     auto& work         = result.collectives;
     const auto columns = std::max({batch, decode, std::size_t(shape.prefill_chunk)});
     work.push_back({Collective::AllReduce, DType::BF16, hidden, hidden * columns, hidden});
+    if (profile_->local.size > 1 &&
+        profile_->local.qsa.query_heads == profile_->config.text.qsa.query_heads) {
+        const auto w        = std::size_t(profile_->local.size);
+        const auto max_step = std::size_t(shape.draft_tokens + 1);
+        const auto seg_solo = (max_step + w - 1) / w;
+        const auto seg_conc = ((batch + w - 1) / w) * max_step;
+        work.push_back({Collective::AllGather, DType::BF16, hidden,
+                        hidden * std::max(seg_solo, seg_conc), hidden});
+    }
     const auto sequence = execution::sequence_parallel_policy(profile_->local.size);
     if (sequence.minimum_columns &&
         shape.prefill_chunk >= std::uint32_t(sequence.minimum_columns)) {
@@ -99,11 +108,22 @@ std::vector<distributed::GroupRequirements> RankPreparation::communication_requi
         constexpr auto candidates = std::size_t(Vocabulary::candidates);
         work.push_back(
             {Collective::AllGather, DType::I64, candidates, candidates * decode, candidates});
-        if (profile_->mtp) {
+        if (profile_->mtp || profile_->draft) {
             constexpr auto records = std::size_t(Vocabulary::candidates_with_lse);
             work.push_back({Collective::AllGather, DType::U64, records, records * batch, records});
+        }
+        if (profile_->mtp) {
             work.push_back({Collective::AllGather, DType::U64, Vocabulary::greedy_with_lse,
                             Vocabulary::greedy_with_lse * batch, Vocabulary::greedy_with_lse});
+        }
+        if (profile_->draft) {
+            const auto k = std::size_t(profile_->config.draft->dflash2->selector_top_k);
+            work.push_back({Collective::AllGather, DType::I64, k,
+                            k * std::size_t(shape.draft_tokens) * batch, k});
+            const auto rank = std::size_t(profile_->draft->selector.n);
+            work.push_back({Collective::Broadcast, DType::BF16, rank,
+                            rank * std::size_t(shape.draft_tokens) * batch, rank,
+                            Reduction::Sum, 0});
         }
     } else {
         work.push_back({Collective::AllGather, DType::FP32, 3,

@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "distributed/communication/selection.h"
 #include "core/platform.h"
 
@@ -18,6 +19,7 @@ CommunicationBackend preference(const GroupDescription& group, CommunicationPoli
     if (policy == CommunicationPolicy::Nccl) return CommunicationBackend::Nccl;
     // Two-rank Spark measurements favor native across the supported payload range.
     if (NINFER_TARGET_SPARK && group.members.size() == 2) return CommunicationBackend::Native;
+    if (NINFER_TARGET_V100 && group.members.size() >= 2) return CommunicationBackend::Native;
     return CommunicationBackend::Nccl;
 }
 

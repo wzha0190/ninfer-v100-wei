@@ -1,4 +1,5 @@
 #pragma once
+#include "core/platform.h"
 #include "ninfer/ops/linear_topk.h"
 #include "ops/linear/topk/workspace.h"
 #include "ops/linear/kernels/mxfp8/a8_plan.h"
@@ -23,6 +24,10 @@ Plan select(QType type, int rows, int k, LinearPolicy policy, int columns);
 Plan select_bf16(int columns);
 Plan select_mxfp8(int columns);
 Plan select_q4(int columns);
+#if NINFER_TARGET_V100
+void launch_v100_fp8(const Tensor&, const Weight&, int, int, const Workspace&, cudaStream_t);
+void launch_v100_q4(const Tensor&, const Weight&, int, int, const Workspace&, cudaStream_t);
+#endif
 
 struct Workspace {
     LinearTopKWorkspace candidates;

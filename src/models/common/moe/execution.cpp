@@ -17,8 +17,10 @@ void execute(const Tensor& hidden, const Parameters& parameters,
     const auto storage = workspace.alloc_bytes(
         workspace_bytes(parameters.profile, epilogue, columns, columns, parameters.subset.kind));
     MemoryArena scratch(storage);
-    const ops::MoeWeights weights{
-        parameters.control, {experts, parameters.activation_calibration}, parameters.shared};
+    const ops::MoeWeights weights{parameters.control,
+                                  {experts, parameters.activation_calibration},
+                                  parameters.shared,
+                                  parameters.include_shared};
     ops::topk_softmax_swiglu_moe(hidden, parameters.profile, weights, parameters.subset, epilogue,
                                  output, validity, scratch, execution, hints);
 }

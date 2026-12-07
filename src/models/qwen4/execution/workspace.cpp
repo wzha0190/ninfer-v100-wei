@@ -17,8 +17,9 @@
 
 namespace ninfer::models::qwen4::execution {
 SequenceParallelPolicy sequence_parallel_policy(std::uint32_t ranks) {
-    return NINFER_TARGET_SPARK && ranks == 2 ? SequenceParallelPolicy{2, 129}
-                                             : SequenceParallelPolicy{};
+    if (NINFER_TARGET_SPARK && ranks == 2) return SequenceParallelPolicy{2, 129};
+    if (NINFER_TARGET_V100 && ranks >= 2) return SequenceParallelPolicy{ranks, 129};
+    return SequenceParallelPolicy{};
 }
 
 namespace {
@@ -43,7 +44,14 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
         prefill && !mtp ? policy.partition(columns, p.local.rank) : TokenPartition(columns);
     const auto local_minimum =
         partition.split() ? policy.partition(minimum, p.local.rank).count : minimum;
-    (void)workspace::roots(a, p.config.text, columns, partition.padded);
+    const bool replicated_qsa =
+        p.local.size > 1 && p.local.qsa.query_heads == p.config.text.qsa.query_heads;
+    const auto exchange_padded =
+        std::max(partition.padded,
+                 (!prefill && !mtp) ? qsa_exchange_padded(columns, batch, last, p.local.size,
+                                                          replicated_qsa)
+                                    : partition.padded);
+    (void)workspace::roots(a, p.config.text, columns, exchange_padded);
     const auto scratch = [&](std::size_t bytes) {
         auto scope = a.scope();
         (void)a.alloc_bytes(bytes);
@@ -97,7 +105,10 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
             } else {
                 const auto& q = std::get<QsaProfile>(layer.mixer);
                 (void)workspace::qsa(a, p.local.qsa, columns);
-                scratch(qsa_projection_workspace_bytes(q, minimum, columns));
+                (void)a.alloc(DType::I32, {1});
+                const int qsa_lo = replicated_qsa ? 1 : minimum;
+                const int qsa_t0 = replicated_qsa ? 1 : first;
+                scratch(qsa_projection_workspace_bytes(q, qsa_lo, columns));
                 const auto buckets = ops::ContextBucketRange::through(options.max_context);
                 const auto qh      = dimension(p.local.qsa.query_heads);
                 const auto kh      = dimension(p.local.qsa.kv_heads);
@@ -110,11 +121,11 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
                     scratch(ops::qsa_sparse_gqa_ragged_workspace_capacity_bytes(
                         options.kv_cache, qh, kh, buckets, 1, last, 1, segments, sm_count));
                 } else {
-                    scratch(ops::qsa_indexer_workspace_capacity_bytes(buckets, batch, first, last));
+                    scratch(ops::qsa_indexer_workspace_capacity_bytes(buckets, batch, qsa_t0, last));
                     scratch(ops::qsa_sparse_gqa_workspace_capacity_bytes(
-                        options.kv_cache, qh, kh, buckets, batch, first, last, sm_count));
+                        options.kv_cache, qh, kh, buckets, batch, qsa_t0, last, sm_count));
                 }
-                scratch(linear(q.output, minimum, columns));
+                scratch(linear(q.output, qsa_lo, columns));
             }
         }
         scratch(ops::hc_combine_norm_mix_workspace_capacity_bytes(layer.ffn_hc, lo, hi));

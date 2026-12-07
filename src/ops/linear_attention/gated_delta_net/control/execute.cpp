@@ -26,6 +26,12 @@ void execute_projection(const Tensor& x, const Weights& weights, const Tensor& a
         launch_n96_k5120(in, out, plan, scratch, execution);
         return;
     case 2048:
+#if NINFER_TARGET_V100
+        if (weights.geometry.heads != 32) {
+            launch_v100_k2048(in, weights.geometry.heads, out, execution);
+            return;
+        }
+#endif
         launch_n64_k2048(in, out, plan, scratch, execution);
         return;
     case 2560:

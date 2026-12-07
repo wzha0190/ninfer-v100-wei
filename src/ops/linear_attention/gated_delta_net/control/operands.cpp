@@ -59,6 +59,8 @@ Geometry describe_profile(const ProjectionProfile& weights) {
         bool supported = (a.n == 96 && (a.k == 5120 || a.k == 2560)) || (a.n == 64 && a.k == 2048);
 #if NINFER_TARGET_SPARK
         supported = supported || (a.n == 48 && a.k == 2560);
+#elif NINFER_TARGET_V100
+        supported = supported || ((a.n == 24 || a.n == 20 || a.n == 32) && a.k == 2048);
 #endif
         require(a.qtype == QType::BF16 && supported, "unsupported parent geometry");
         return {a.n / 2, a.k};

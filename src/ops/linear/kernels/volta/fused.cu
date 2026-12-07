@@ -612,8 +612,8 @@ void volta_prepack_fp8_qpn(Weight& weight, CudaExecutionView execution) {
     if (weight.layout == QuantLayout::VoltaQpn) return;
     const int n = weight.n, k = weight.k;
     if (weight.layout != QuantLayout::RowScale || n <= 0 || k <= 0 || (n % 32) != 0 ||
-        (k % 128) != 0 || weight.qdata == nullptr || weight.scales == nullptr)
-        throw std::invalid_argument("volta_prepack_fp8_qpn: requires aligned N%32 K%128 RowScale");
+        (k % 64) != 0 || weight.qdata == nullptr || weight.scales == nullptr)
+        throw std::invalid_argument("volta_prepack_fp8_qpn: requires aligned N%32 K%64 RowScale");
 
     // Prepack in <= 128 MiB row-tile chunks (always multiples of 32 rows) to bound peak scratch.
     constexpr std::size_t kMaxScratchBytes = std::size_t{128} << 20;

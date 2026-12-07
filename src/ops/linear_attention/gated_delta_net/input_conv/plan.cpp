@@ -16,7 +16,8 @@ ProjectionPlan select_projection_plan(const WeightProfile& weights, std::int32_t
 
 ConvPlan select_conv_plan(const WeightProfile& weights, Batch batch) {
     if (weights.format == Format::Fp8 &&
-        weights.geometry.input_rows == gdn_fp8_n12288_k2048::kInputRows)
+        weights.geometry.input_rows == gdn_fp8_n12288_k2048::kInputRows &&
+        weights.geometry.value_rows == gdn_fp8_n12288_k2048::kValueRows)
         return gdn_fp8_n12288_k2048::select_conv_plan(weights.policy, batch);
     ConvPlan plan{select_projection_plan(weights, batch.columns())};
     if (NINFER_TARGET_V100 && (weights.format == Format::Fp8 || weights.format == Format::Nvfp4)) {

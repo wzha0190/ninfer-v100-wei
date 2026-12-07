@@ -12,6 +12,7 @@ struct Parameters {
     ops::ExpertActivationCalibration activation_calibration;
     ExpertBankDeviceView resident;
     ops::ExpertSubset subset;
+    bool include_shared = true;
 };
 
 [[nodiscard]] std::size_t

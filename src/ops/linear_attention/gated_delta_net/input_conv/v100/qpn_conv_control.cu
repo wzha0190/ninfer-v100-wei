@@ -15,14 +15,8 @@
 namespace ninfer::ops::detail::gdn_v100 {
 namespace {
 
-constexpr int kInputRows     = 2048;
-constexpr int kValueRows     = 4096;
-constexpr int kChannels      = 8192;
-constexpr int kProjectedRows = 12288;
-constexpr int kHeads         = 32;
-constexpr int kFp8Blocks     = kProjectedRows / 32; // 384
-constexpr int kWarps         = 4;                   // 128 threads/CTA -> 5 CTAs/SM
-constexpr int kCtrlBlocks    = (2 * kHeads) / kWarps; // 16 -> 384 + 16 = 400 = 80 * 5 CTAs
+constexpr int kInputRows = 2048;
+template <int ValueHeads> inline constexpr int kGdnWarps = (ValueHeads <= 16) ? 8 : 4;
 
 struct ControlOperands {
     const __nv_bfloat16* a_weights;
@@ -33,11 +27,18 @@ struct ControlOperands {
     float* beta;
 };
 
-template <int Tokens, class Publish>
-__global__ __launch_bounds__(kWarps * 32, 5) void volta_gdn_qpn_conv_control_kernel(
+template <int ValueHeads, int Tokens, class Publish>
+__global__ __launch_bounds__(kGdnWarps<ValueHeads> * 32, ValueHeads <= 16 ? 3 : 5)
+void volta_gdn_qpn_conv_control_kernel(
     VoltaPackedFp8 p, ControlOperands ctrl, GdnConvEpilogue<Publish> conv, __nv_bfloat16* z_base) {
     static_assert(Tokens >= 1 && Tokens <= 8);
-    constexpr int kThreads = kWarps * 32;
+    constexpr int kWarps         = kGdnWarps<ValueHeads>;
+    constexpr int kHeads         = ValueHeads;
+    constexpr int kValueRows     = ValueHeads * 128;
+    constexpr int kChannels      = ValueHeads * 256;
+    constexpr int kProjectedRows = ValueHeads * 384;
+    constexpr int kFp8Blocks     = kProjectedRows / 32;
+    constexpr int kThreads       = kWarps * 32;
     const int tid          = int(threadIdx.x);
     const int warp         = tid >> 5;
     const int lane         = tid & 31;
@@ -194,31 +195,36 @@ __global__ __launch_bounds__(kWarps * 32, 5) void volta_gdn_qpn_conv_control_ker
     }
 }
 
-template <int Tokens, class Publish>
+template <int ValueHeads, int Tokens, class Publish>
 void launch_typed(const Tensor& x, const Weight& input_weight, const Tensor& conv_weight,
                   ConstStateFieldView source, const Tensor& valid, GdnConvOutputs out,
                   const ControlOperands& ctrl, Publish publish, int batch_rows,
                   cudaStream_t stream) {
+    constexpr int kValueRows     = ValueHeads * 128;
+    constexpr int kKeyRows       = ValueHeads * 64;
+    constexpr int kProjectedRows = ValueHeads * 384;
+    constexpr int kWarps         = kGdnWarps<ValueHeads>;
+    constexpr int kFp8Blocks     = kProjectedRows / 32;
+    constexpr int kCtrlBlocks    = (2 * ValueHeads + kWarps - 1) / kWarps;
     VoltaPackedFp8 p{fp8_a16_operands(x.view({kInputRows, Tokens * batch_rows}), input_weight)};
-    auto conv_out = make_gdn_conv_output<GdnConvGeometry<kValueRows>, Tokens>(
+    auto conv_out = make_gdn_conv_output<GdnConvGeometry<kValueRows, kKeyRows, kKeyRows>, Tokens>(
         conv_weight, source, valid, out.query, out.key, out.value, out.z, publish);
     const dim3 grid(kFp8Blocks + kCtrlBlocks, static_cast<unsigned>(batch_rows));
-    volta_gdn_qpn_conv_control_kernel<Tokens, Publish>
+    volta_gdn_qpn_conv_control_kernel<ValueHeads, Tokens, Publish>
         <<<grid, kWarps * 32, 0, stream>>>(p, ctrl, conv_out.conv, conv_out.z);
     CUDA_CHECK(cudaGetLastError());
 }
 
-} // namespace
-
-void launch_qpn_conv_control(const Tensor& x, const Weight& input_weight, const Tensor& conv,
-                             ConstStateFieldView source, GdnConvDestination destination,
-                             const Tensor& valid, GdnConvOutputs out,
-                             const gdn_control::Weights& control_weights, GdnConvControl control,
-                             gdn_input::Batch batch, cudaStream_t stream) {
-    const auto* a_w = static_cast<const __nv_bfloat16*>(control_weights.first->qdata);
-    const auto* b_w = control_weights.second
-                          ? static_cast<const __nv_bfloat16*>(control_weights.second->qdata)
-                          : (a_w + std::int64_t(kHeads) * kInputRows);
+template <int ValueHeads>
+void dispatch_heads(const Tensor& x, const Weight& input_weight, const Tensor& conv,
+                    ConstStateFieldView source, GdnConvDestination destination, const Tensor& valid,
+                    GdnConvOutputs out, const gdn_control::Weights& control_weights,
+                    GdnConvControl control, gdn_input::Batch batch, cudaStream_t stream) {
+    constexpr int kChannels = ValueHeads * 256;
+    const auto* a_w         = static_cast<const __nv_bfloat16*>(control_weights.first->qdata);
+    const auto* b_w         = control_weights.second
+                                  ? static_cast<const __nv_bfloat16*>(control_weights.second->qdata)
+                                  : (a_w + std::int64_t(ValueHeads) * kInputRows);
     const ControlOperands ctrl{a_w,
                                b_w,
                                static_cast<const float*>(control.a_log.data),
@@ -231,16 +237,17 @@ void launch_qpn_conv_control(const Tensor& x, const Weight& input_weight, const 
             state->records.storage.data,
             static_cast<const std::int64_t*>(state->records.byte_offsets.data), nullptr,
             state->field.tensor.region.offset, 0};
-        launch_typed<1>(x, input_weight, conv, source, valid, out, ctrl,
-                        make_snapshot_history_publish(dst, kChannels), batch.rows, stream);
+        launch_typed<ValueHeads, 1>(x, input_weight, conv, source, valid, out, ctrl,
+                                    make_snapshot_history_publish(dst, kChannels), batch.rows,
+                                    stream);
         return;
     }
 
     const RecordColumnPublish publish{
         static_cast<__nv_bfloat16*>(std::get<Tensor>(destination).data), kChannels, batch.tokens};
     const auto dispatch = [&]<int T>() {
-        launch_typed<T>(x, input_weight, conv, source, valid, out, ctrl, publish, batch.rows,
-                        stream);
+        launch_typed<ValueHeads, T>(x, input_weight, conv, source, valid, out, ctrl, publish,
+                                    batch.rows, stream);
     };
     switch (batch.tokens) {
     case 2:
@@ -259,6 +266,31 @@ void launch_qpn_conv_control(const Tensor& x, const Weight& input_weight, const 
         return dispatch.template operator()<8>();
     default:
         throw std::logic_error("volta_gdn_qpn_conv_control: unsupported token count");
+    }
+}
+
+} // namespace
+
+void launch_qpn_conv_control(const Tensor& x, const Weight& input_weight, const Tensor& conv,
+                             ConstStateFieldView source, GdnConvDestination destination,
+                             const Tensor& valid, GdnConvOutputs out,
+                             const gdn_control::Weights& control_weights, GdnConvControl control,
+                             gdn_input::Batch batch, cudaStream_t stream) {
+    switch (control_weights.geometry.heads) {
+    case 32:
+        return dispatch_heads<32>(x, input_weight, conv, source, destination, valid, out,
+                                  control_weights, control, batch, stream);
+    case 12:
+        return dispatch_heads<12>(x, input_weight, conv, source, destination, valid, out,
+                                  control_weights, control, batch, stream);
+    case 10:
+        return dispatch_heads<10>(x, input_weight, conv, source, destination, valid, out,
+                                  control_weights, control, batch, stream);
+    case 16:
+        return dispatch_heads<16>(x, input_weight, conv, source, destination, valid, out,
+                                  control_weights, control, batch, stream);
+    default:
+        throw std::logic_error("volta_gdn_qpn_conv_control: unsupported value head count");
     }
 }
 

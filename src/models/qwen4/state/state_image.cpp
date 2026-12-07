@@ -6,6 +6,12 @@ StateLayout plan_state_image(const Config& config, const GdnConfig& gdn,
     const auto& c = config.text;
     StateImageBuilder b;
     StateLayout out;
+    if (config.draft) {
+        const auto& d = *config.draft;
+        out.draft     = plan_cyclic_kv_cache(b, d.num_hidden_layers, d.sliding_window.value(),
+                                             dimension(d.attention.num_key_value_heads),
+                                             dimension(d.attention.head_dim));
+    }
     out.gdn = plan_linear_attention_state(
         b, {c.gdn_layers, dimension(gdn.conv_channels()), dimension(gdn.conv_width - 1),
             dimension(gdn.value_heads), dimension(gdn.value_dim), dimension(gdn.key_dim),
@@ -27,12 +33,6 @@ StateLayout plan_state_image(const Config& config, const GdnConfig& gdn,
         out.conditioning =
             b.add(DType::BF16, {dimension(c.residual_width())}, 1, "Main MTP conditioning");
         out.mtp_qsa = qsa(1);
-    }
-    if (config.draft) {
-        const auto& d = *config.draft;
-        out.draft     = plan_cyclic_kv_cache(b, d.num_hidden_layers, d.sliding_window.value(),
-                                             dimension(d.attention.num_key_value_heads),
-                                             dimension(d.attention.head_dim));
     }
     out.images = b.finish();
     return out;

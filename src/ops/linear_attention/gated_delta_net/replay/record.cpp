@@ -20,7 +20,9 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
     const std::int32_t width       = q.ne[2];
     const std::int32_t rows        = q.ne[3];
     const bool registered_heads    = (qk_heads == 16 && (value_heads == 48 || value_heads == 32)) ||
-                                  (qk_heads == 8 && value_heads == 24);
+                                  (qk_heads == 8 && (value_heads == 24 || value_heads == 16)) ||
+                                  (qk_heads == 6 && value_heads == 12) ||
+                                  (qk_heads == 5 && value_heads == 10);
     if (!registered_heads || width < 2 || width > 16 || rows <= 0) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported geometry");
     }

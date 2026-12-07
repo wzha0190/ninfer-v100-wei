@@ -3,6 +3,7 @@
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/common/cuda/volta_quadpair.cuh"
 #include "ops/linear/topk/dispatch.h"
+#include "ops/linear/topk/keys/dispatch.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -43,7 +44,7 @@ template <int K, int Tiles, bool Prepacked, bool UseGm>
 __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void fp8_volta_qpn_topk(
     const __nv_bfloat16* __restrict__ hidden, const uint4* __restrict__ gm_hidden,
     const std::uint8_t* __restrict__ codes, const __nv_bfloat16* __restrict__ scales,
-    std::uint64_t* __restrict__ keys, int rows, int valid_rows, int columns) {
+    std::uint64_t* __restrict__ keys, int rows, int valid_rows, int row_begin, int columns) {
     constexpr int kGroupK   = 16;
     constexpr int kGroups   = K / kGroupK; // 128 (K=2048) or 320 (K=5120)
     constexpr int kSplitK   = 4;
@@ -174,7 +175,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void fp8_volta_qpn_topk(
         for (int t = warp; t < columns; t += kSplitK) {
             const float score =
                 (cs[0][t][lane] + cs[1][t][lane] + cs[2][t][lane] + cs[3][t][lane]) * sc;
-            const auto key    = in_vocab ? common::score_id_order_key(score, row0 + lane) : 0ull;
+            const auto key    = in_vocab ? common::score_id_order_key(score, row_begin + row0 + lane) : 0ull;
             const auto sorted = sort_key(key, lane);
             if (rt == 0) {
                 if (lane < kLinearTopK) best[t][lane] = sorted;
@@ -198,35 +199,64 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void fp8_volta_qpn_topk(
 
 template <int K, int Tiles, bool Prepacked, bool UseGm>
 void launch_topk_fp8_volta_impl(const Tensor& hidden, const uint4* gm_hidden, const Weight& head,
-                                const LinearTopKWorkspace& workspace, int columns,
-                                cudaStream_t stream) {
-    const int valid_rows = std::min(head.n, kLinearTopKFullValidRows);
+                                const LinearTopKWorkspace& workspace, int row_begin, int valid_rows,
+                                int columns, cudaStream_t stream) {
     fp8_volta_qpn_topk<K, Tiles, Prepacked, UseGm><<<workspace.producer_groups, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(hidden.data), gm_hidden,
         static_cast<const std::uint8_t*>(head.qdata),
         static_cast<const __nv_bfloat16*>(head.scales),
-        static_cast<std::uint64_t*>(workspace.partial_keys.data), head.n, valid_rows, columns);
+        static_cast<std::uint64_t*>(workspace.partial_keys.data), head.n, valid_rows, row_begin,
+        columns);
     CUDA_CHECK(cudaGetLastError());
 }
 
 template <int K, bool Prepacked>
 void dispatch_topk_fp8_volta_gm(const Tensor& hidden, const uint4* gm_hidden, const Weight& head,
-                                const LinearTopKWorkspace& workspace, int columns,
-                                cudaStream_t stream) {
+                                const LinearTopKWorkspace& workspace, int row_begin, int valid_rows,
+                                int columns, cudaStream_t stream) {
     if (gm_hidden) {
         if (columns <= 8)
             launch_topk_fp8_volta_impl<K, 1, Prepacked, true>(hidden, gm_hidden, head, workspace,
-                                                              columns, stream);
+                                                              row_begin, valid_rows, columns,
+                                                              stream);
         else
             launch_topk_fp8_volta_impl<K, 2, Prepacked, true>(hidden, gm_hidden, head, workspace,
-                                                              columns, stream);
+                                                              row_begin, valid_rows, columns,
+                                                              stream);
     } else {
         if (columns <= 8)
             launch_topk_fp8_volta_impl<K, 1, Prepacked, false>(hidden, nullptr, head, workspace,
-                                                               columns, stream);
+                                                               row_begin, valid_rows, columns,
+                                                               stream);
         else
             launch_topk_fp8_volta_impl<K, 2, Prepacked, false>(hidden, nullptr, head, workspace,
-                                                               columns, stream);
+                                                               row_begin, valid_rows, columns,
+                                                               stream);
+    }
+}
+
+void launch_topk_fp8_volta_range(const Tensor& hidden, const Weight& head,
+                                 const LinearTopKWorkspace& workspace, int row_begin, int domain,
+                                 cudaStream_t stream) {
+    const int columns     = hidden.ne[1];
+    const int valid_rows  = std::min(head.n, std::max(0, domain - row_begin));
+    const bool prepacked  = head.layout == QuantLayout::VoltaQpn;
+    const auto* gm_hidden = static_cast<const uint4*>(
+        volta_stage_bf16_to_gm(hidden.data, head.k, columns, stream));
+    if (head.k == 2048) {
+        if (prepacked)
+            dispatch_topk_fp8_volta_gm<2048, true>(hidden, gm_hidden, head, workspace, row_begin,
+                                                   valid_rows, columns, stream);
+        else
+            dispatch_topk_fp8_volta_gm<2048, false>(hidden, gm_hidden, head, workspace, row_begin,
+                                                    valid_rows, columns, stream);
+    } else {
+        if (prepacked)
+            dispatch_topk_fp8_volta_gm<5120, true>(hidden, gm_hidden, head, workspace, row_begin,
+                                                   valid_rows, columns, stream);
+        else
+            dispatch_topk_fp8_volta_gm<5120, false>(hidden, gm_hidden, head, workspace, row_begin,
+                                                    valid_rows, columns, stream);
     }
 }
 
@@ -234,25 +264,12 @@ void dispatch_topk_fp8_volta_gm(const Tensor& hidden, const uint4* gm_hidden, co
 
 void launch_topk_fp8_volta_small(const Tensor& hidden, const Weight& head, const Tensor*,
                                  const LinearTopKWorkspace& workspace, cudaStream_t stream) {
-    const int columns     = hidden.ne[1];
-    const bool prepacked  = head.layout == QuantLayout::VoltaQpn;
-    const auto* gm_hidden = static_cast<const uint4*>(
-        volta_stage_bf16_to_gm(hidden.data, head.k, columns, stream));
-    if (head.k == 2048) {
-        if (prepacked)
-            dispatch_topk_fp8_volta_gm<2048, true>(hidden, gm_hidden, head, workspace, columns,
-                                                   stream);
-        else
-            dispatch_topk_fp8_volta_gm<2048, false>(hidden, gm_hidden, head, workspace, columns,
-                                                    stream);
-    } else {
-        if (prepacked)
-            dispatch_topk_fp8_volta_gm<5120, true>(hidden, gm_hidden, head, workspace, columns,
-                                                   stream);
-        else
-            dispatch_topk_fp8_volta_gm<5120, false>(hidden, gm_hidden, head, workspace, columns,
-                                                    stream);
-    }
+    launch_topk_fp8_volta_range(hidden, head, workspace, 0, kLinearTopKFullValidRows, stream);
+}
+
+void topk_keys::launch_v100_fp8(const Tensor& hidden, const Weight& head, int begin, int domain,
+                                const topk_keys::Workspace& workspace, cudaStream_t stream) {
+    launch_topk_fp8_volta_range(hidden, head, workspace.candidates, begin, domain, stream);
 }
 
 } // namespace ninfer::ops::detail

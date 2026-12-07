@@ -48,4 +48,7 @@ make_native_backend(const DeviceContext&, const GroupDescription&, std::uint32_t
                     unsigned lane_budget, std::shared_ptr<std::atomic<bool>> stop,
                     std::shared_ptr<NativeProgress>& progress);
 
+[[nodiscard]] std::unique_ptr<Backend>
+make_volta_p2p_backend(const DeviceContext&, const GroupDescription&, std::uint32_t rank);
+
 } // namespace ninfer::distributed::detail

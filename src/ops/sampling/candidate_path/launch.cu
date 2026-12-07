@@ -103,6 +103,7 @@ struct DeviceArgs {
     const unsigned long long* keys;
     std::int32_t* merged_ids;
     const std::int32_t* live_rows;
+    int ranks;
 };
 
 template <class Codebook>
@@ -134,13 +135,23 @@ struct alignas(16) SelectorShared {
 // sequence, then merge in five warp exchanges without decoding or narrowing keys.
 template <class Codebook>
 __device__ unsigned long long merged_key(const DeviceArgs<Codebook>& a, std::int64_t column) {
-    const int lane = threadIdx.x & 31;
-    const int rank = lane / 16, local = rank ? 31 - lane : lane;
-    auto key = a.keys[(std::int64_t(rank) * a.steps * a.batch + column) * 16 + local];
+    const int lane   = threadIdx.x & 31;
+    const int rank   = lane / 16;
+    const int local  = rank ? 31 - lane : lane;
+    const auto stride = std::int64_t(a.steps) * a.batch;
+    auto key         = a.keys[(std::int64_t(rank) * stride + column) * 16 + local];
 #pragma unroll
     for (int distance = 16; distance; distance /= 2) {
         const auto other = __shfl_xor_sync(kFullWarpMask, key, distance);
         key = (lane & distance) == 0 ? (key > other ? key : other) : (key < other ? key : other);
+    }
+    for (int r = 2; r < a.ranks; ++r) {
+        if (lane >= 16) key = a.keys[(std::int64_t(r) * stride + column) * 16 + (31 - lane)];
+#pragma unroll
+        for (int distance = 16; distance; distance /= 2) {
+            const auto other = __shfl_xor_sync(kFullWarpMask, key, distance);
+            key = (lane & distance) == 0 ? (key > other ? key : other) : (key < other ? key : other);
+        }
     }
     return key;
 }
@@ -407,7 +418,9 @@ void launch_candidate_path(SelectorPlan plan, CandidateSelectorInput input,
                                         input == CandidateSelectorInput::GatheredKeys
                                             ? static_cast<int*>(candidate_ids.data)
                                             : nullptr,
-                                        static_cast<const std::int32_t*>(live_rows.data)};
+                                        static_cast<const std::int32_t*>(live_rows.data),
+                                        input == CandidateSelectorInput::GatheredKeys ? keys.ne[3]
+                                                                                    : 1};
         const auto launch = [&]<bool Gathered, int Warps>() {
             if (plan.route == SelectorRoute::Direct) {
                 selector_walk_kernel<Gathered, Warps, Codebook>

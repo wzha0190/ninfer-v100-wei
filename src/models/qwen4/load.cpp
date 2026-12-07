@@ -6,6 +6,7 @@
 #include "models/qwen4/ple/placement.h"
 #if NINFER_TARGET_V100
 #    include "ninfer/ops/volta_fused.h"
+#    include <cstdio>
 #    include <unordered_set>
 #endif
 
@@ -82,8 +83,7 @@ ResolvedLoadPlan resolve_rank_load(const artifact::Reader& reader,
         return resolve_load(reader, std::move(definition), device, {}, rank.ple_placement);
     if (!definition || definition->artifact_id() != reader.artifact_id())
         throw artifact::ArtifactError("rank definition belongs to another artifact");
-    if (definition->config().draft)
-        throw std::invalid_argument("Qwen4 DFlash2 requires a single GPU");
+    // Distributed DFlash2 supported via sharded output_head + AllGather topk keys.
     if (definition->config().text.ple && rank.ple_placement != ple::Placement::Device)
         throw artifact::ArtifactError("distributed Qwen4 requires Device PLE placement");
     auto selection = select_weights(reader, *definition, rank, device);
@@ -143,41 +143,18 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
         }
         }
     }
-    if (plan.selection_) {
-        auto out = std::unique_ptr<ModelShard>(
-            new ModelShard(definition, std::move(backing), {}, {}, std::move(table)));
-        out->rank_ = std::move(plan.rank_);
-        out->local_parents_.reserve(parent_count);
-        for (std::size_t i = 0; i < parent_count; ++i)
-            out->local_parents_.push_back(out->backing_.parent({i}, device.device()));
-        out->bound_ = bind_selected_weights(definition->weight_data(), plan.selection_->weights,
-                                            requests, out->local_parents_);
-        out->local_banks_         = bind_selected_experts(plan.selection_->weights, requests,
-                                                          out->local_parents_, device.device());
-        out->expert_descriptions_ = std::move(plan.selection_->weights.expert_descriptions);
-        return out;
-    }
-    std::vector<PendingWeight> pending;
-    pending.reserve(definition->weight_data().size());
-    for (std::size_t i = 0; i < definition->weight_data().size(); ++i) {
-        const auto& description = definition->weight_data()[i];
-        pending.push_back(
-            {definition->parameter({i}), description.uses, description.source_objects});
-    }
-    auto bound = resolve_weights(std::move(pending), backing, plan.devices_);
-    auto banks = moe::bind_banks(definition->expert_banks(), backing, plan.bank_devices_);
 #if NINFER_TARGET_V100
-    {
+    const auto prepack_volta_qpn = [&](const std::vector<BoundWeight>& target_bound) {
         std::unordered_set<const WeightParent*> excluded;
         auto exclude_id = [&](WeightId id) {
-            for (const auto& part : bound.at(id.index).view.parts)
+            for (const auto& part : target_bound.at(id.index).view.parts)
                 if (part.parent) excluded.insert(part.parent);
         };
         auto exclude_hc = [&](const HcWeights& hc) {
             exclude_id(hc.down);
             exclude_id(hc.up);
         };
-        for (const auto& bw : bound) {
+        for (const auto& bw : target_bound) {
             for (const auto& part : bw.view.parts) {
                 if (!part.parent) continue;
                 const auto& g = part.parent->geometry;
@@ -206,6 +183,7 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
         if (w.draft) exclude_id(w.draft->token_embedding);
 
         std::unordered_set<const WeightParent*> visited;
+        int prepacked_count = 0;
         auto prepack_parent = [&](const WeightParent* parent, bool paired) {
             if (!parent || parent->device != device.device()) return;
             if (excluded.count(parent) || !visited.insert(parent).second) return;
@@ -225,21 +203,24 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
             wt.qdata           = mutable_parent.data;
             wt.scales          = mutable_parent.data + g.scale_offset;
             if (g.format == QType::FP8_E4M3FN_ROW_BF16 && g.layout == QuantLayout::RowScale &&
-                (k % 128) == 0) {
+                (k % 64) == 0) {
                 ops::volta_prepack_fp8_qpn(wt, device.transfer_view());
                 g.layout = QuantLayout::VoltaQpn;
+                ++prepacked_count;
             } else if (g.format == QType::Q8_G32_FP16 && g.layout == QuantLayout::RowSplit &&
                        g.padded_columns == k && (k % 128) == 0) {
                 ops::volta_prepack_q8_qpn(wt, device.transfer_view());
                 g.layout = QuantLayout::VoltaQpn;
+                ++prepacked_count;
             } else if (g.format == QType::Q4_G64_FP16 && g.layout == QuantLayout::RowSplit &&
                        !paired && g.padded_columns == k && (k % 64) == 0) {
                 ops::volta_prepack_q4_qpn(wt, device.transfer_view());
                 g.layout = QuantLayout::VoltaQpn;
+                ++prepacked_count;
             }
         };
         auto prepack_id = [&](WeightId id, bool paired = false) {
-            const auto& view = bound.at(id.index).view;
+            const auto& view = target_bound.at(id.index).view;
             if (view.parts.size() != 1) return;
             prepack_parent(view.parts[0].parent, paired);
         };
@@ -297,7 +278,38 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
                 prepack_id(layer.mlp.down);
             }
         }
+        std::fprintf(stderr, "[volta_qpn dev=%d] prepacked %d tensors (excluded=%zu)\n",
+                     device.device().index(), prepacked_count, excluded.size());
+    };
+#endif
+    if (plan.selection_) {
+        auto out = std::unique_ptr<ModelShard>(
+            new ModelShard(definition, std::move(backing), {}, {}, std::move(table)));
+        out->rank_ = std::move(plan.rank_);
+        out->local_parents_.reserve(parent_count);
+        for (std::size_t i = 0; i < parent_count; ++i)
+            out->local_parents_.push_back(out->backing_.parent({i}, device.device()));
+        out->bound_ = bind_selected_weights(definition->weight_data(), plan.selection_->weights,
+                                            requests, out->local_parents_);
+        out->local_banks_         = bind_selected_experts(plan.selection_->weights, requests,
+                                                          out->local_parents_, device.device());
+        out->expert_descriptions_ = std::move(plan.selection_->weights.expert_descriptions);
+#if NINFER_TARGET_V100
+        prepack_volta_qpn(out->bound_);
+#endif
+        return out;
     }
+    std::vector<PendingWeight> pending;
+    pending.reserve(definition->weight_data().size());
+    for (std::size_t i = 0; i < definition->weight_data().size(); ++i) {
+        const auto& description = definition->weight_data()[i];
+        pending.push_back(
+            {definition->parameter({i}), description.uses, description.source_objects});
+    }
+    auto bound = resolve_weights(std::move(pending), backing, plan.devices_);
+    auto banks = moe::bind_banks(definition->expert_banks(), backing, plan.bank_devices_);
+#if NINFER_TARGET_V100
+    prepack_volta_qpn(bound);
 #endif
     auto out = std::unique_ptr<ModelShard>(new ModelShard(std::move(definition), std::move(backing),
                                                           std::move(bound), std::move(banks),

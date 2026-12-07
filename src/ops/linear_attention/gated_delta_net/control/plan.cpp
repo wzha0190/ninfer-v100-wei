@@ -66,6 +66,13 @@ std::span<const Route> routes(Geometry geometry, bool norm = false) {
 #endif
     }
     if (geometry.heads == 32 && geometry.input_rows == 2048) return kN64K2048;
+#if NINFER_TARGET_V100
+    if ((geometry.heads == 12 || geometry.heads == 10 || geometry.heads == 16) &&
+        geometry.input_rows == 2048) {
+        static constexpr std::array kV100SmallHeads{Route{1, kLast, {Kernel::TiledGemv, 1}}};
+        return kV100SmallHeads;
+    }
+#endif
     if (geometry.heads == 48 && geometry.input_rows == 2560) return routes_n96_k2560();
 #if NINFER_TARGET_SPARK
     if (geometry.heads == 24 && geometry.input_rows == 2560) return routes_n48_k2560();

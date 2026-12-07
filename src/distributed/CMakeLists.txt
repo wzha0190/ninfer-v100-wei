@@ -24,5 +24,11 @@ if(NINFER_ENABLE_DISTRIBUTED)
     ninfer_cuda_library(ninfer_distributed_cuda)
     target_link_libraries(ninfer_distributed_cuda PRIVATE
       ninfer_cpu ninfer_distributed_wire PkgConfig::IBVERBS)
+  elseif(NINFER_TARGET STREQUAL "v100")
+    target_sources(ninfer_distributed_cuda PRIVATE
+      communication/volta_p2p/backend.cpp
+      communication/volta_p2p/kernels.cu)
+    ninfer_cuda_library(ninfer_distributed_cuda)
+    target_link_libraries(ninfer_distributed_cuda PRIVATE ninfer_distributed_wire)
   endif()
 endif()

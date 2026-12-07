@@ -1,4 +1,5 @@
 #pragma once
+#include "core/platform.h"
 
 #include "ops/linear_attention/gated_delta_net/control/workspace.h"
 
@@ -24,6 +25,10 @@ void launch_small_n96_k5120(const Inputs& in, GdnControlOutputs out, Plan plan, 
                             CudaExecutionView execution);
 void launch_n64_k2048(const Inputs& in, GdnControlOutputs out, Plan plan, Scratch scratch,
                       CudaExecutionView execution);
+#if NINFER_TARGET_V100
+void launch_v100_k2048(const Inputs& in, int heads, GdnControlOutputs out,
+                       CudaExecutionView execution);
+#endif
 void launch_n96_k2560(const Inputs& in, GdnControlOutputs out, Plan plan, Scratch scratch,
                       CudaExecutionView execution);
 void launch_n48_k2560(const Inputs& in, GdnControlOutputs out, Plan plan, Scratch scratch,

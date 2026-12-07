@@ -24,7 +24,7 @@ execution::DFlashRun RankProgramImpl::dflash_run(int batch, ops::ContextBucket b
     const int k     = dimension(parameters.profile->config.draft->dflash2->selector_top_k);
     const auto row  = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
     return {parameters,
-            {resources.workspace, *resources.states},
+            {resources.workspace, *resources.states, parallel ? &*parallel : nullptr},
             {row(io.anchors), row(io.decode.base_positions), row(d.valid_columns),
              row(io.decode.source_offsets), row(d.proposal_rows),
              static_cast<const ops::SamplingConfig*>(device_tensor(*io.sampling).data), bucket},
@@ -95,7 +95,7 @@ void RankProgramImpl::prepare_dflash() {
         prepare_verify_ids(f.batch, steps);
         if (!ple_driver.requires_handoff() && std::ranges::any_of(f.rows, &WorkRow::constrained))
             read_drafts(f.batch);
-        ple_driver.lookup(f.batch, nullptr);
+        ple_driver.lookup(f.batch, parallel ? &*parallel : nullptr);
     }
     ple_driver.seal(f.ple, work.draft_extents);
     prepare_main();

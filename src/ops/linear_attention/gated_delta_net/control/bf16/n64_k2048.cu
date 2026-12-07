@@ -87,6 +87,43 @@ void launch_n64_k2048(const Inputs& in, GdnControlOutputs out, Plan plan, Scratc
     if (!launched) (void)launch_mma<Geometry, 1>(in, out, {}, e);
 }
 
+#if NINFER_TARGET_V100
+namespace {
+template <int Heads>
+void launch_v100_heads_k2048(const Inputs& in, GdnControlOutputs out, cudaStream_t stream) {
+    const int t       = in.x.ne[1];
+    const auto launch = [&]<int Cols>() {
+        tiled_gemv_kernel<Heads, 2048, Cols, 256>
+            <<<dim3(2 * Heads, (t + Cols - 1) / Cols), 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(in.x.data),
+                static_cast<const __nv_bfloat16*>(in.a), static_cast<const __nv_bfloat16*>(in.b),
+                static_cast<const float*>(in.a_log.data), static_cast<const float*>(in.dt_bias.data),
+                static_cast<float*>(out.g.data), static_cast<float*>(out.beta.data), t);
+    };
+    if (t == 1)
+        launch.template operator()<1>();
+    else if (t <= 4)
+        launch.template operator()<4>();
+    else
+        launch.template operator()<8>();
+    CUDA_CHECK(cudaGetLastError());
+}
+} // namespace
+
+void launch_v100_k2048(const Inputs& in, int heads, GdnControlOutputs out, CudaExecutionView e) {
+    switch (heads) {
+    case 12:
+        return launch_v100_heads_k2048<12>(in, out, e.stream());
+    case 10:
+        return launch_v100_heads_k2048<10>(in, out, e.stream());
+    case 16:
+        return launch_v100_heads_k2048<16>(in, out, e.stream());
+    default:
+        throw std::logic_error("gdn_control: unsupported V100 head count");
+    }
+}
+#endif
+
 bool launch_norm_n64_k2048(const Inputs& in, const Norm& norm, GdnControlOutputs out, NormPlan plan,
                            Scratch scratch, CudaExecutionView e) {
     using Geometry = MmaGeometry<32, 2048, 64>;

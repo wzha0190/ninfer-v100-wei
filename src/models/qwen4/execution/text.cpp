@@ -17,8 +17,16 @@ TextRun::TextRun(const Parameters& p, TextExecution execution, BatchView batch, 
                                                .partition(batch.tokens, p.profile->local.rank)
                                          : TokenPartition(batch.tokens * batch.batch)),
       scope_(execution.workspace.scope()),
-      roots_(workspace::roots(execution.workspace, p.profile->config.text,
-                              batch.tokens * batch.batch, partition_.padded)),
+      roots_(workspace::roots(
+          execution.workspace, p.profile->config.text, batch.tokens * batch.batch,
+          std::max(partition_.padded,
+                   sequence_update(update)
+                       ? partition_.padded
+                       : qsa_exchange_padded(
+                             batch.tokens * batch.batch, batch.batch, batch.tokens,
+                             p.profile->local.size,
+                             p.profile->local.qsa.query_heads ==
+                                 p.profile->config.text.qsa.query_heads)))),
       expert_activity_(execution.experts ? execution.experts->begin(batch.tokens * batch.batch,
                                                                     batch.active_tokens)
                                          : std::nullopt) {
@@ -115,6 +123,32 @@ bool TextRun::advance_layer(std::uint32_t i) {
     return true;
 }
 
+QsaSlice TextRun::qsa_slice() const {
+    const auto& config = parameters_.profile->config.text;
+    const bool replicated =
+        parameters_.profile->local.qsa.query_heads == config.qsa.query_heads;
+    const int w = dimension(parameters_.profile->local.size);
+    const int r = dimension(parameters_.profile->local.rank);
+    if (!replicated || w <= 1 || !execution_.parallel) return {};
+    if (const auto* packed = std::get_if<PackedPrefillState>(&update_)) {
+        if (packed->ragged.num_seqs() != 1 || packed->ragged.total_tokens() != batch_.tokens ||
+            batch_.batch != 1)
+            return {};
+    }
+    if (partitioned_)
+        return {QsaSlice::Mode::Tokens, partition_.begin, partition_.count, partition_.segment,
+                false};
+    if (sequence_update(update_)) return {};
+    if (batch_.batch == 1 && batch_.tokens >= w) {
+        const int seg   = (batch_.tokens + w - 1) / w;
+        const int begin = (r * seg < batch_.tokens) ? (r * seg) : (batch_.tokens - 1);
+        const int count =
+            (r * seg < batch_.tokens) ? std::min(seg, batch_.tokens - r * seg) : 1;
+        return {QsaSlice::Mode::Tokens, begin, count, seg, true};
+    }
+    return {};
+}
+
 QsaRun TextRun::local_qsa(std::uint32_t i) {
     const auto& state = parameters_.profile->config.text.layers[i];
     const auto& p     = parameters_.text.layers[i];
@@ -131,10 +165,21 @@ QsaRun TextRun::local_qsa(std::uint32_t i) {
                            ? std::nullopt
                            : std::optional{execution_.states.main_tail(state.state_index,
                                                                        batch_.destination_offsets)};
+    const auto slice = qsa_slice();
+    const int r      = dimension(parameters_.profile->local.rank);
+    Tensor qsa_out   = roots_.output;
+    if (slice.mode == QsaSlice::Mode::Tokens) {
+        qsa_out = slice.needs_gather
+                      ? roots_.exchange_output.slice(1, r * slice.seg_cols, slice.count)
+                      : partition_.local(roots_.exchange_output, 1);
+    } else if (slice.mode == QsaSlice::Mode::Batch) {
+        qsa_out =
+            roots_.exchange_output.slice(1, r * slice.seg_cols, slice.count * batch_.tokens);
+    }
     return QsaRun(roots_.input, parameters_.profile->local.qsa, std::get<QsaParameters>(p.mixer),
                   batch_, execution_.states.main_tail(state.state_index, batch_.source_offsets),
-                  after, execution_.cache.layer(state.state_index), records, roots_.output, arena,
-                  cuda_, std::get_if<PackedPrefillState>(&update_));
+                  after, execution_.cache.layer(state.state_index), records, qsa_out, arena, cuda_,
+                  std::get_if<PackedPrefillState>(&update_), slice);
 }
 
 void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
@@ -156,16 +201,34 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
                             static_cast<std::size_t>(roots_.input.nb[1]), width, rows, cuda_);
         }
     }
+    bool replicated_mixer = false;
+    QsaSlice slice{};
     if (const auto* g = std::get_if<GdnParameters>(&p.mixer)) {
         gdn(roots_.input, parameters_.profile->local.gdn, *g, batch_, execution_.states.gdn(),
             state.state_index, update_, config.norm_epsilon, roots_.output, execution_.workspace,
             cuda_);
     } else {
+        slice = qsa_slice();
         local_qsa(i).execute(submit);
+        replicated_mixer =
+            (parameters_.profile->local.qsa.query_heads == config.qsa.query_heads);
     }
     if (i == 0 && execution_.first_collective_ready)
         execution_.first_collective_ready->wait(cuda_.stream());
-    combine_mix(reduce_output(), roots_.attention_injection, p.ffn_hc, roots_.ffn_injection);
+    Tensor mixer_out;
+    if (slice.needs_gather) {
+        const int r = dimension(parameters_.profile->local.rank);
+        const int w = dimension(parameters_.profile->local.size);
+        auto gathered = roots_.exchange_output.slice(1, 0, slice.seg_cols * w);
+        execution_.parallel->gather(
+            roots_.exchange_output.slice(1, r * slice.seg_cols, slice.seg_cols), gathered, cuda_);
+        mixer_out = roots_.exchange_output.slice(1, 0, batch_.tokens * batch_.batch);
+    } else if (replicated_mixer) {
+        mixer_out = partitioned_ ? partition_.local(roots_.exchange_output, 1) : roots_.output;
+    } else {
+        mixer_out = reduce_output();
+    }
+    combine_mix(mixer_out, roots_.attention_injection, p.ffn_hc, roots_.ffn_injection);
 }
 
 void TextRun::resident_ffn(std::uint32_t i) {

@@ -30,12 +30,21 @@ private:
 
 using QsaSubmit = std::function<void(const QsaReadout&)>;
 
+struct QsaSlice {
+    enum class Mode { None, Tokens, Batch };
+    Mode mode        = Mode::None;
+    int begin        = 0;
+    int count        = 0;
+    int seg_cols     = 0;
+    bool needs_gather = false;
+};
+
 class QsaRun {
 public:
     QsaRun(const Tensor&, const QsaConfig&, const QsaParameters&, BatchView,
            ops::QsaTailStateView before, std::optional<ops::QsaTailStateView> after,
            ops::QsaCacheView, ops::QsaRawRecordWriteView, Tensor output, MemoryArena&,
-           CudaExecutionView, const PackedPrefillState* = nullptr);
+           CudaExecutionView, const PackedPrefillState* = nullptr, QsaSlice = {});
     void prepare();
     [[nodiscard]] QsaReadout readout(ops::ContextBucketRange);
     void finish();
@@ -55,8 +64,10 @@ private:
     MemoryArena& arena_;
     CudaExecutionView cuda_;
     const PackedPrefillState* packed_;
+    QsaSlice slice_;
     MemoryArena::Scope scope_;
     workspace::QsaBuffers buffers_;
+    Tensor local_valid_;
 };
 
 void qsa_history(const Tensor& input, const QsaConfig&, const QsaHistoryParameters&,

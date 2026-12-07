@@ -90,8 +90,11 @@ void execute(CandidateSelectorInput input, const Tensor& ids, const Tensor& unar
     tensor(ids, DType::I32, {16, steps, batch}, "candidate IDs");
     if (input == CandidateSelectorInput::Candidates)
         tensor(unary, DType::FP32, {16, steps, batch}, "unary scores");
-    else
-        tensor(keys, DType::I64, {16, steps, batch, 2}, "gathered keys", 8);
+    else {
+        if (keys.ne[3] < 2)
+            throw std::invalid_argument("candidate_selector_path: invalid gathered key rank count");
+        tensor(keys, DType::I64, {16, steps, batch, keys.ne[3]}, "gathered keys", 8);
+    }
     if (!operand::aligned(configs, alignof(SamplingConfig)))
         throw std::invalid_argument("candidate_selector_path: invalid configs");
 

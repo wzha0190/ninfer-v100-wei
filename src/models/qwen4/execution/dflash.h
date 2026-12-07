@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/parallel_execution.h"
 #include "models/qwen4/execution/parameters.h"
 #include "models/qwen4/execution_shape.h"
 #include "models/qwen4/state/state_image.h"
@@ -13,6 +14,7 @@ namespace ninfer::models::qwen4::execution {
 struct DraftExecution {
     MemoryArena& workspace;
     const StateViews& states;
+    ParallelExecution* parallel = nullptr;
 };
 
 struct DraftInputs {

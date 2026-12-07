@@ -85,7 +85,7 @@ void validate_expert_profile(const RoutedSwiGLUProfile& p) {
         const auto policy = [](LinearPolicy value) {
             return value == LinearPolicy::A16Only || value == LinearPolicy::AllowA4;
         };
-        require(f.intermediate == 512 && f.down_type == QType::NVFP4 &&
+        require((f.intermediate == 512 || (NINFER_TARGET_V100 && (f.intermediate == 192 || f.intermediate == 128))) && f.down_type == QType::NVFP4 &&
                     f.gate_up_layout == QuantLayout::BlockScaleK16M128x4 &&
                     f.down_layout == f.gate_up_layout && policy(f.gate_up_policy) &&
                     policy(f.down_policy),
@@ -130,7 +130,7 @@ void validate_shared_profile(const SwiGLUProfile& p, int hidden) {
         const auto policy = [](LinearPolicy value) {
             return value == LinearPolicy::A16Only || value == LinearPolicy::AllowA8;
         };
-        require(p.hidden == hidden && p.intermediate == 512 && p.down_type == p.gate_up_type &&
+        require(p.hidden == hidden && (p.intermediate == 512 || (NINFER_TARGET_V100 && (p.intermediate == 256 || p.intermediate == 192 || p.intermediate == 128))) && p.down_type == p.gate_up_type &&
                     (p.gate_up_layout == QuantLayout::RowScale ||
                      (NINFER_TARGET_V100 && p.gate_up_layout == QuantLayout::VoltaQpn)) &&
                     p.down_layout == p.gate_up_layout && policy(p.gate_up_policy) &&

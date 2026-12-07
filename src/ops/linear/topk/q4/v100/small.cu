@@ -3,6 +3,7 @@
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/common/cuda/volta_quadpair.cuh"
 #include "ops/linear/topk/dispatch.h"
+#include "ops/linear/topk/keys/dispatch.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -35,7 +36,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void q4_mapped_volta_qpn_t
     const __nv_bfloat16* __restrict__ hidden, const uint4* __restrict__ gm_hidden,
     const std::uint8_t* __restrict__ codes, const std::uint16_t* __restrict__ scales,
     const std::int32_t* __restrict__ ids, std::uint64_t* __restrict__ keys, int rows,
-    int valid_rows, int padded_groups, int columns) {
+    int valid_rows, int row_begin, int padded_groups, int columns) {
     constexpr int kGroupK   = 64;
     constexpr int kCodeB    = 32;
     constexpr int kGroups   = K / kGroupK; // 80 (k=5120) or 32 (k=2048)
@@ -177,7 +178,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void q4_mapped_volta_qpn_t
     __syncthreads();
 
     const bool in_vocab = (row0 + lane < valid_rows);
-    const int id        = in_vocab ? (ids ? ids[row0 + lane] : (row0 + lane)) : 0;
+    const int id        = in_vocab ? (ids ? ids[row0 + lane] : (row_begin + row0 + lane)) : 0;
     for (int t = warp; t < columns; t += kSplitK) {
         const float score =
             cs[0][t][lane] + cs[1][t][lane] + cs[2][t][lane] + cs[3][t][lane];
@@ -193,8 +194,8 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void q4_mapped_volta_qpn_t
 template <int K, int Tiles, bool Prepacked, bool UseGm>
 void launch_topk_q4_volta_impl(const Tensor& hidden, const uint4* gm_hidden, const Weight& head,
                                const Tensor* id_map, const LinearTopKWorkspace& workspace,
-                               int padded_groups, int columns, cudaStream_t stream) {
-    const int valid_rows = id_map ? head.n : std::min(head.n, kLinearTopKFullValidRows);
+                               int row_begin, int valid_rows, int padded_groups, int columns,
+                               cudaStream_t stream) {
     q4_mapped_volta_qpn_topk<K, Tiles, Prepacked, UseGm>
         <<<workspace.producer_groups, 128, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(hidden.data), gm_hidden,
@@ -202,39 +203,40 @@ void launch_topk_q4_volta_impl(const Tensor& hidden, const uint4* gm_hidden, con
             static_cast<const std::uint16_t*>(head.scales),
             id_map ? static_cast<const std::int32_t*>(id_map->data) : nullptr,
             static_cast<std::uint64_t*>(workspace.partial_keys.data), head.n, valid_rows,
-            padded_groups, columns);
+            row_begin, padded_groups, columns);
 }
 
 template <int K, bool Prepacked>
 void dispatch_topk_q4_volta_gm(const Tensor& hidden, const uint4* gm_hidden, const Weight& head,
                                const Tensor* id_map, const LinearTopKWorkspace& workspace,
-                               int padded_groups, int columns, cudaStream_t stream) {
+                               int row_begin, int valid_rows, int padded_groups, int columns,
+                               cudaStream_t stream) {
     if (gm_hidden) {
         if (columns <= 8)
             launch_topk_q4_volta_impl<K, 1, Prepacked, true>(hidden, gm_hidden, head, id_map,
-                                                             workspace, padded_groups, columns,
-                                                             stream);
+                                                             workspace, row_begin, valid_rows,
+                                                             padded_groups, columns, stream);
         else
             launch_topk_q4_volta_impl<K, 2, Prepacked, true>(hidden, gm_hidden, head, id_map,
-                                                             workspace, padded_groups, columns,
-                                                             stream);
+                                                             workspace, row_begin, valid_rows,
+                                                             padded_groups, columns, stream);
     } else {
         if (columns <= 8)
             launch_topk_q4_volta_impl<K, 1, Prepacked, false>(hidden, nullptr, head, id_map,
-                                                              workspace, padded_groups, columns,
-                                                              stream);
+                                                              workspace, row_begin, valid_rows,
+                                                              padded_groups, columns, stream);
         else
             launch_topk_q4_volta_impl<K, 2, Prepacked, false>(hidden, nullptr, head, id_map,
-                                                              workspace, padded_groups, columns,
-                                                              stream);
+                                                              workspace, row_begin, valid_rows,
+                                                              padded_groups, columns, stream);
     }
 }
 
-} // namespace
-
-void launch_topk_q4_volta_small(const Tensor& hidden, const Weight& head, const Tensor* id_map,
-                                const LinearTopKWorkspace& workspace, cudaStream_t stream) {
+void launch_topk_q4_volta_range(const Tensor& hidden, const Weight& head, const Tensor* id_map,
+                                const LinearTopKWorkspace& workspace, int row_begin, int domain,
+                                cudaStream_t stream) {
     const int columns       = hidden.ne[1];
+    const int valid_rows    = id_map ? head.n : std::min(head.n, std::max(0, domain - row_begin));
     const int padded_groups = head.padded_shape[1] / 64;
     const bool prepacked    = head.layout == QuantLayout::VoltaQpn;
     const auto* gm_hidden   = static_cast<const uint4*>(
@@ -242,21 +244,36 @@ void launch_topk_q4_volta_small(const Tensor& hidden, const Weight& head, const 
     if (head.k == 2048) {
         if (prepacked)
             dispatch_topk_q4_volta_gm<2048, true>(hidden, gm_hidden, head, id_map, workspace,
-                                                  padded_groups, columns, stream);
+                                                  row_begin, valid_rows, padded_groups, columns,
+                                                  stream);
         else
             dispatch_topk_q4_volta_gm<2048, false>(hidden, gm_hidden, head, id_map, workspace,
-                                                   padded_groups, columns, stream);
+                                                   row_begin, valid_rows, padded_groups, columns,
+                                                   stream);
     } else {
         if (prepacked)
-            dispatch_topk_q4_volta_gm<kLinearTopKHidden, true>(hidden, gm_hidden, head, id_map,
-                                                               workspace, padded_groups, columns,
-                                                               stream);
+            dispatch_topk_q4_volta_gm<kLinearTopKHidden, true>(
+                hidden, gm_hidden, head, id_map, workspace, row_begin, valid_rows, padded_groups,
+                columns, stream);
         else
-            dispatch_topk_q4_volta_gm<kLinearTopKHidden, false>(hidden, gm_hidden, head, id_map,
-                                                                workspace, padded_groups, columns,
-                                                                stream);
+            dispatch_topk_q4_volta_gm<kLinearTopKHidden, false>(
+                hidden, gm_hidden, head, id_map, workspace, row_begin, valid_rows, padded_groups,
+                columns, stream);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+void launch_topk_q4_volta_small(const Tensor& hidden, const Weight& head, const Tensor* id_map,
+                                const LinearTopKWorkspace& workspace, cudaStream_t stream) {
+    launch_topk_q4_volta_range(hidden, head, id_map, workspace, 0, kLinearTopKFullValidRows,
+                               stream);
+}
+
+void topk_keys::launch_v100_q4(const Tensor& hidden, const Weight& head, int begin, int domain,
+                               const topk_keys::Workspace& workspace, cudaStream_t stream) {
+    launch_topk_q4_volta_range(hidden, head, nullptr, workspace.candidates, begin, domain, stream);
 }
 
 } // namespace ninfer::ops::detail

@@ -95,8 +95,11 @@ void gdn_input_proj_conv_control(const Tensor& x, const ProjectionWeights& weigh
 #if NINFER_TARGET_V100
     if (input_weights.format == input::Format::Fp8 &&
         input_weights.first->layout == QuantLayout::VoltaQpn &&
-        input_weights.geometry.input_rows == 2048 && input_weights.geometry.value_rows == 4096 &&
-        control_weights.geometry.heads == 32 && batch.tokens >= 1 && batch.tokens <= 8) {
+        input_weights.geometry.input_rows == 2048 &&
+        input_weights.geometry.value_rows == control_weights.geometry.heads * 128 &&
+        (control_weights.geometry.heads == 32 || control_weights.geometry.heads == 12 ||
+         control_weights.geometry.heads == 10 || control_weights.geometry.heads == 16) &&
+        batch.tokens >= 1 && batch.tokens <= 8) {
         return detail::gdn_v100::launch_qpn_conv_control(
             x, *input_weights.first, conv, source, destination, valid, out, control_weights,
             control, batch, execution.stream());

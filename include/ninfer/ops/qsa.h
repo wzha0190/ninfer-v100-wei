@@ -454,4 +454,7 @@ qsa_indexer_ragged_workspace_capacity_bytes(ContextBucketRange buckets, int min_
     KvCacheStorage storage, int query_heads, int kv_heads, ContextBucketRange buckets,
     int min_tokens, int max_tokens, int min_segments, int max_segments, int sm_count);
 
+void qsa_slice_valid_columns(const Tensor& valid_columns, int begin, int count, Tensor& out,
+                             CudaExecutionView execution);
+
 } // namespace ninfer::ops

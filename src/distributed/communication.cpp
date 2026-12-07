@@ -202,7 +202,10 @@ void Group::enqueue(const CollectiveCall& call, const void* source, void* destin
         std::none_of(p.requirements.collectives.begin(), p.requirements.collectives.end(),
                      [&](const auto& r) { return r.contains(call); }))
         throw std::invalid_argument(
-            "collective is outside the prepared communication requirements");
+            "collective is outside the prepared communication requirements: op=" +
+            std::to_string(static_cast<int>(call.operation)) +
+            " dtype=" + std::to_string(static_cast<int>(call.dtype)) +
+            " count=" + std::to_string(call.count));
     if (size() == 1) {
         if (source != destination)
             CUDA_CHECK(cudaMemcpyAsync(destination, source, call.count * dtype_size(call.dtype),
@@ -334,6 +337,19 @@ CommunicationPreparation CommunicationContext::prepare(std::span<const GroupRequ
                 (!p.requirements.collectives.empty() || !p.requirements.peers.empty())) {
                 auto backend = detail::make_native_backend(device_, p.description, p.rank,
                                                            lane_budget, stop_, native_progress_);
+                if (backend) {
+                    auto connection = backend->prepare(p.requirements);
+                    if (!connection.data.empty()) {
+                        prepared.connections.push_back(std::move(connection));
+                        p.backends.push_back(
+                            {std::move(backend), {.backend = CommunicationBackend::Native}});
+                    }
+                }
+            }
+#elif NINFER_TARGET_V100
+            if (policy != CommunicationPolicy::Nccl && !p.requirements.collectives.empty() &&
+                p.requirements.peers.empty()) {
+                auto backend = detail::make_volta_p2p_backend(device_, p.description, p.rank);
                 if (backend) {
                     auto connection = backend->prepare(p.requirements);
                     if (!connection.data.empty()) {

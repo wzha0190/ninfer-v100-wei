@@ -1,4 +1,5 @@
 #pragma once
+#include "core/platform.h"
 #include "ops/linear/kernels/fp8/fp8_launch.h"
 #include "ops/linear/kernels/fp8/fp8_a8_plan.h"
 
@@ -23,4 +24,11 @@ extern const Fp8LinearShape kFp8N248320K5120;
 extern const Fp8LinearShape kFp8N2048K2048;
 extern const Fp8LinearShape kFp8N2048K4096;
 extern const Fp8LinearShape kFp8N248320K2048;
+#if NINFER_TARGET_V100
+extern const Fp8LinearShape kFp8N2048K1536;
+extern const Fp8LinearShape kFp8N2048K1280;
+extern const Fp8LinearShape kFp8N82816K2048;
+extern const Fp8LinearShape kFp8N82688K2048;
+extern const Fp8LinearShape kFp8N124160K2048;
+#endif
 } // namespace ninfer::ops::detail

@@ -40,20 +40,20 @@ struct Storage {
 };
 
 template <class Arena>
-Storage allocate(Arena& arena, const SwiGLUProfile&, const SwiGLUProfile* shared, int tokens,
+Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile* shared, int tokens,
                  ExpertSubsetKind subset) {
     Storage s{};
-    constexpr int H = Shape::hidden, I = Shape::intermediate, E = Shape::experts, K = Shape::top_k;
+    constexpr int H = Shape::hidden, E = Shape::experts, K = Shape::top_k;
+    const int I     = profile.intermediate;
     const int assignments = K * tokens;
 
     if (shared) {
-        s.shared_product = arena.alloc(DType::BF16, {I, tokens}, 256);
+        const int si     = shared->intermediate;
+        s.shared_product = arena.alloc(DType::BF16, {si, tokens}, 256);
         s.shared_output  = arena.alloc(DType::BF16, {H, tokens}, 256);
         // Shared gate_up and down execute sequentially and share their Volta scratch window.
-        // Allocate both via sub-scopes if Arena supports scope, or max-size backing via Layout.
-        // Here we allocate them sequentially (shared scratch is small: <= 6 MiB at T=2048).
-        s.shared_gate_scratch = allocate_volta_linear(arena, 2 * I, H, tokens);
-        s.shared_down_scratch = allocate_volta_linear(arena, H, I, tokens);
+        s.shared_gate_scratch = allocate_volta_linear(arena, 2 * si, H, tokens);
+        s.shared_down_scratch = allocate_volta_linear(arena, H, si, tokens);
     }
 
     if (subset == ExpertSubsetKind::None) return s;

@@ -131,6 +131,7 @@ struct MoeWeights {
     Weight control; // BF16 [E+1,H]: routed logits, then one independent shared logit.
     CudaSwiGLUExperts routed;
     SwiGLUWeights shared;
+    bool include_shared = true;
 };
 
 // Pure L2 read-ahead; the referenced CUDA storage outlives the submitted device work.

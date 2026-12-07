@@ -19,7 +19,14 @@ struct CausalConvSnapshotPlan {
     bool masked;
 };
 
-enum class CausalConvSplitGeometry { Rows2048x2048x4096, Rows2048x2048x6144, Rows1024x1024x3072 };
+enum class CausalConvSplitGeometry {
+    Rows2048x2048x4096,
+    Rows2048x2048x6144,
+    Rows1024x1024x3072,
+    Rows768x768x1536,
+    Rows640x640x1280,
+    Rows1024x1024x2048,
+};
 
 inline CausalConvRoute select_causal_conv_plan(const Tensor& x, const Tensor& weight,
                                                const Tensor& state_in, const Tensor& state_out,

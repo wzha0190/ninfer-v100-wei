@@ -92,7 +92,7 @@ Fp8WeightGeometry validate_fp8_weight(const Weight& weight, const char* operatio
     if (weight.qtype != QType::FP8_E4M3FN_ROW_BF16 ||
         (weight.layout != QuantLayout::RowScale &&
          !(NINFER_TARGET_V100 && weight.layout == QuantLayout::VoltaQpn && weight.n % 32 == 0 &&
-           weight.k % 128 == 0)) ||
+           weight.k % 64 == 0)) ||
         weight.scale_dtype != DType::BF16 ||
         weight.group_size != static_cast<std::uint32_t>(weight.k) || weight.group != weight.k ||
         weight.ndim != 2 || weight.shape[0] != weight.n || weight.shape[1] != weight.k ||

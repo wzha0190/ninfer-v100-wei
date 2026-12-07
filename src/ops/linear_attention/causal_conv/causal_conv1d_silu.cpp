@@ -90,6 +90,15 @@ detail::CausalConvSplitGeometry require_split_geometry(const Tensor& x, const Te
     if (x.ne[0] == 5120 && out0.ne[0] == 1024 && out1.ne[0] == 1024 && out2.ne[0] == 3072) {
         return detail::CausalConvSplitGeometry::Rows1024x1024x3072;
     }
+    if (x.ne[0] == 3072 && out0.ne[0] == 768 && out1.ne[0] == 768 && out2.ne[0] == 1536) {
+        return detail::CausalConvSplitGeometry::Rows768x768x1536;
+    }
+    if (x.ne[0] == 2560 && out0.ne[0] == 640 && out1.ne[0] == 640 && out2.ne[0] == 1280) {
+        return detail::CausalConvSplitGeometry::Rows640x640x1280;
+    }
+    if (x.ne[0] == 4096 && out0.ne[0] == 1024 && out1.ne[0] == 1024 && out2.ne[0] == 2048) {
+        return detail::CausalConvSplitGeometry::Rows1024x1024x2048;
+    }
     throw std::invalid_argument("causal_conv1d: split received an unregistered row profile");
 }
 

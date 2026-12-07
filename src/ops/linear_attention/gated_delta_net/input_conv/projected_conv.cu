@@ -142,6 +142,22 @@ void dispatch(const Tensor& projected, const Tensor& conv_weight,
                                        key, value, publish, stream);
         return;
     }
+    if (projected.ne[0] == 3072 && query.ne[0] == 768 && key.ne[0] == 768 && value.ne[0] == 1536) {
+        launch<3072, 768, 768, 1536>(projected, conv_weight, state_read, valid_columns, query, key,
+                                     value, publish, stream);
+        return;
+    }
+    if (projected.ne[0] == 2560 && query.ne[0] == 640 && key.ne[0] == 640 && value.ne[0] == 1280) {
+        launch<2560, 640, 640, 1280>(projected, conv_weight, state_read, valid_columns, query, key,
+                                     value, publish, stream);
+        return;
+    }
+    if (projected.ne[0] == 4096 && query.ne[0] == 1024 && key.ne[0] == 1024 &&
+        value.ne[0] == 2048) {
+        launch<4096, 1024, 1024, 2048>(projected, conv_weight, state_read, valid_columns, query,
+                                       key, value, publish, stream);
+        return;
+    }
 #if NINFER_TARGET_SPARK
     if (projected.ne[0] == 5120 && query.ne[0] == 1024 && key.ne[0] == 1024 &&
         value.ne[0] == 3072) {
