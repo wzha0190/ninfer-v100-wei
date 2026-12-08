@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdlib>
 
 #include "core/device.h"
 #include "ninfer/ops/volta_fused.h"
@@ -301,13 +302,26 @@ void launch_q8_qpn_kernel(const Q8LinearOperands& operands, const uint4* gm_x, O
         <<<grid, SplitK * 32, 0, stream>>>(operands, gm_x, output, epilogue, token_offset);
 }
 
+// Narrow (<= 2048-row) decode projections with K at or above this width use 16 K-split warps
+// per CTA: with only 64 CTAs on 80 SMs, more warps per CTA raise memory-level parallelism.
+// NINFER_Q8_WIDE_SPLIT_MINK overrides it (a large value restores the 8-warp selection).
+inline int q8_wide_split_min_k() {
+    static const int value = [] {
+        const char* v = std::getenv("NINFER_Q8_WIDE_SPLIT_MINK");
+        const int parsed = v ? std::atoi(v) : 0;
+        return parsed > 0 ? parsed : 4096;
+    }();
+    return value;
+}
+
 template <int Tiles, bool Paired, bool Prepacked, bool UseGm, class Output, class Epilogue>
 void dispatch_q8_qpn_tiles(const Q8LinearOperands& operands, const uint4* gm_x, Output output,
                            Epilogue epilogue, int token_offset, cudaStream_t stream) {
     if (operands.rows >= 16384) {
         launch_q8_qpn_kernel<Tiles, 4, Paired, Prepacked, UseGm>(operands, gm_x, output, epilogue,
                                                                  token_offset, stream);
-    } else if (Tiles == 1 && operands.rows <= 8192 && operands.k >= 16384) {
+    } else if (Tiles == 1 && ((operands.rows <= 8192 && operands.k >= 16384) ||
+                              (operands.rows <= 2048 && operands.k >= q8_wide_split_min_k()))) {
         launch_q8_qpn_kernel<Tiles, 16, Paired, Prepacked, UseGm>(operands, gm_x, output, epilogue,
                                                                   token_offset, stream);
     } else {
