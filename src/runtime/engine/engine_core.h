@@ -805,6 +805,9 @@ private:
     std::atomic<bool> admission_check_pending_{false};
     std::atomic<std::uint64_t> schedule_revision_{0};
     std::uint64_t published_revision_   = 0;
+    // Stats publication requested during a scheduling pass; performed after the executor flush
+    // so observability work never delays dispatch of the next decode step.
+    bool stats_publish_deferred_        = false;
     Clock::time_point pending_deadline_ = Clock::time_point::max();
     std::atomic<bool> pending_scan_requested_{true};
     std::uint64_t worker_accounted_elapsed_ns_ = 0;

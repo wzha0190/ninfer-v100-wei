@@ -1393,7 +1393,7 @@ template <class Instance>
             break;
         }
         case CycleStep::Complete:
-            publish_runtime_stats();
+            stats_publish_deferred_ = true;
             cycle_step_ = CycleStep::Boundary;
             break;
         case CycleStep::Boundary:
@@ -1505,7 +1505,7 @@ void EngineCore<Instance>::worker_loop() noexcept {
             progressed    = poll_execution(boundary);
             finish_engine_phase(boundary, EngineHostPhase::Boundary);
             const auto revision = schedule_revision_.load(std::memory_order_acquire);
-            if (revision != published_revision_) publish_runtime_stats();
+            if (revision != published_revision_) stats_publish_deferred_ = true;
             const bool schedule = progressed || revision != scheduled_revision ||
                                   !execution_outstanding() || Clock::now() >= pending_deadline_ ||
                                   (prefill_coalesce_waits_ && !materializing_);
@@ -1517,14 +1517,15 @@ void EngineCore<Instance>::worker_loop() noexcept {
                 finish_engine_phase(boundary, EngineHostPhase::Boundary);
             }
             if (advance_cycle()) {
-                progressed = true;
-                publish_runtime_stats();
+                progressed              = true;
+                stats_publish_deferred_ = true;
             }
             {
                 ExecutionCallScope call(*this, CoordinatorCall::Flush);
                 instance_.executor->flush();
                 call.finish();
             }
+            if (std::exchange(stats_publish_deferred_, false)) publish_runtime_stats();
             outstanding = execution_outstanding();
             if (!outstanding) progressed |= process_measurement();
             if (outstanding) {
