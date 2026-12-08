@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "models/qwen4/parallel/plan.h"
 
 #include "ninfer/ops/weight_input.h"
@@ -74,10 +75,21 @@ RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::u
                                           : std::span<const std::uint32_t>{};
                 if (ep_size == 3 && m.experts == 256 && shared_range.size != m.shared_intermediate / 3) {
                     // Ranks 0 & 1 have 192 shared rows vs 128 on rank 2; deal 85 / 85 / 86 routed experts.
+                    // Pass 4C: by default every expert is resident on two ranks (home h and h - 1)
+                    // and decode balances each step's selected experts across ranks; static MaskOnes
+                    // paths (prefill, T=1) still run each expert once on its home rank.
+                    // NINFER_EP_REPLICA=1 restores single residency.
+                    const char* replica_env = std::getenv("NINFER_EP_REPLICA");
+                    const bool replicate    = !replica_env || std::atoi(replica_env) != 1;
+                    if (replicate) bank.mask_values.assign(m.experts, 0);
                     for (std::uint32_t index = 0; index < m.experts; ++index) {
                         const std::uint32_t owner = (index < 255) ? (index % 3) : 2U;
-                        if (owner == rank)
-                            bank.ids.push_back(priority.empty() ? index : priority[index]);
+                        const std::uint32_t id    = priority.empty() ? index : priority[index];
+                        if (owner == rank || (replicate && owner == (rank + 1) % 3))
+                            bank.ids.push_back(id);
+                        if (replicate)
+                            bank.mask_values[id] =
+                                owner == rank ? 1 : 2 + 4 * static_cast<std::int32_t>(owner);
                     }
                 } else {
                     for (std::uint32_t index = rank; index < m.experts; index += ep_size)

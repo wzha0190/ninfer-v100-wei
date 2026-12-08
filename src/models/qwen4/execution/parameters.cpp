@@ -55,6 +55,8 @@ public:
         BlockParameters out;
         out.attention_hc = hc(w.attention_hc);
         out.ffn_hc       = hc(w.ffn_hc);
+        if (auto* mix = std::get_if<ops::HcFp8MixWeights>(&out.ffn_hc.mix))
+            mix->router_input = true;
         if (const auto* g = std::get_if<GdnWeights>(&w.mixer)) {
             out.mixer = GdnParameters{
                 projection({g->query, g->key, g->value, g->z}),

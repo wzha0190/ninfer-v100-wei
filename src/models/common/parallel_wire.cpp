@@ -74,6 +74,8 @@ void encode_expert_partitions(Encoder& out, std::span<const ExpertPartition> par
         out.u32(bank.intermediate.size);
         out.u64(bank.ids.size());
         for (auto id : bank.ids) out.u32(id);
+        out.u64(bank.mask_values.size());
+        for (auto v : bank.mask_values) out.u32(static_cast<std::uint32_t>(v));
     }
 }
 
@@ -83,6 +85,8 @@ std::vector<ExpertPartition> decode_expert_partitions(Decoder& in) {
         bank.intermediate = {in.u32(), in.u32()};
         bank.ids.resize(in.count(4));
         for (auto& id : bank.ids) id = in.u32();
+        bank.mask_values.resize(in.count(4));
+        for (auto& v : bank.mask_values) v = static_cast<std::int32_t>(in.u32());
     }
     return partitions;
 }

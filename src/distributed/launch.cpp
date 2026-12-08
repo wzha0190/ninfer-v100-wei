@@ -166,8 +166,7 @@ WorkerProcess::WorkerProcess(const DeploymentNode& node, WorkerBootstrap bootstr
         const auto equal = assignment.find('=');
         const auto name  = assignment.substr(0, equal);
         if (equal != assignment.npos &&
-            (name.starts_with("NCCL_") || name == "NINFER_VRAM_BUDGET_MIB" ||
-             name == "NINFER_CUDA_SYNC"))
+            (name.starts_with("NCCL_") || name.starts_with("NINFER_")))
             bootstrap.environment.emplace(name, assignment.substr(equal + 1));
     }
     for (const auto& [key, value] : node.environment) bootstrap.environment[key] = value;

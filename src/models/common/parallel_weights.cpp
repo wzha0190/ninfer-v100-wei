@@ -61,6 +61,7 @@ SelectedWeights select_weights(const artifact::Reader& reader,
             selected_ids[id] = true;
         }
         auto& selection       = out.experts[bank];
+        selection.mask_values = partition.mask_values;
         const bool complete   = partition.ids.size() == count;
         const bool compressed = source.gate_up.layout.layout == QuantLayout::Csf32 ||
                                 source.down.layout.layout == QuantLayout::Csf32;
@@ -85,7 +86,8 @@ SelectedWeights select_weights(const artifact::Reader& reader,
             const artifact::Shape down_shape{partition.ids.size(), hidden, range.size};
             selection.packed = {add(artifact::slice_tensor(reader, gu_shape, gu), bank + 1),
                                 add(artifact::slice_tensor(reader, down_shape, down), bank + 1),
-                                complete ? std::vector<std::uint32_t>{} : partition.ids};
+                                complete ? std::vector<std::uint32_t>{} : partition.ids,
+                                complete ? std::vector<std::int32_t>{} : partition.mask_values};
         } else {
             if (range.begin != 0 || range.size != intermediate)
                 throw artifact::ArtifactError("indexed expert partition requires whole experts");
@@ -188,12 +190,13 @@ bind_selected_experts(const SelectedWeights& selection,
             else
                 out.emplace_back(parent(bank.packed->gate_up), parent(bank.packed->down),
                                  bank.packed->logical_ids, selection.expert_descriptions[i].count,
-                                 device);
+                                 device, bank.packed->mask_values);
         } else {
             std::vector<moe::ResidentExpertEntry> entries;
             for (const auto& e : bank.entries)
                 entries.push_back({e.expert, &parent(e.gate_up), &parent(e.down)});
-            out.emplace_back(entries, selection.expert_descriptions[i].count, device);
+            out.emplace_back(entries, selection.expert_descriptions[i].count, device,
+                             bank.mask_values);
         }
     }
     return out;

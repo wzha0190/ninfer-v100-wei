@@ -116,6 +116,8 @@ struct HcBf16FinalMixProfile {
 struct HcFp8MixWeights {
     SingleProjectionWeight down, up; // [rank,4H], [4H,rank], row-scaled E4M3/BF16.
     Weight injection;                // BF16 Contiguous [4,4H].
+    // The mix feeds a replicated-EP MoE router: every rank must derive bit-identical outputs.
+    bool router_input = false;
 };
 
 struct HcFp8FinalMixWeights {

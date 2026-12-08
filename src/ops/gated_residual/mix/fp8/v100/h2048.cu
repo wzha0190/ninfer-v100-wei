@@ -29,6 +29,10 @@ constexpr int kFusedGemvMaxM = 2;
 constexpr int kFusedHmmaMaxM = 16;
 constexpr int kChunk         = 512;
 constexpr int kDownSplitSmall = 16;
+// Fixed-point scale for the deterministic HC down reduction: int64 addition is associative, so
+// the result is independent of CTA order and identical on every rank (resolution 2^-32, range
+// +-2^31, against FP32 partials of a 512-wide FP16 dot product).
+constexpr float kHcFixScale = 4294967296.0f;
 
 // Branchless E4M3 quad decode -> 2 half2 scaled by 2^-8 (exact for all finite E4M3 codes,
 // including subnormals; 2^8 factor restored once in each kernel's FP32 epilogue).
@@ -132,7 +136,7 @@ __global__ __launch_bounds__(256, 4) void hc_combine_norm_inject_fp16_v100_kerne
     hc::Operands o, __nv_bfloat16* __restrict__ z_norm_dst, half* __restrict__ z_fp16_dst,
     float* __restrict__ down_sum, unsigned* __restrict__ stream_max,
     const __nv_bfloat16* __restrict__ w_inj, float* __restrict__ inj_partials,
-    unsigned* __restrict__ tickets = nullptr) {
+    unsigned long long* __restrict__ fix_acc = nullptr) {
     constexpr hc::Form Kind = Unit ? hc::Form::AddNorm : hc::Form::CombineNorm;
     const int s             = int(blockIdx.x); // 0..3
     const int tok           = int(blockIdx.y); // 0..m-1
@@ -143,7 +147,7 @@ __global__ __launch_bounds__(256, 4) void hc_combine_norm_inject_fp16_v100_kerne
     const int elem          = tid * 8;
 
     if (s == 0) down_sum[std::int64_t(tok) * kRank + tid] = 0.0f;
-    if (tickets && s == 0 && tok == 0 && tid < kRank / 32) tickets[tid] = 0u;
+    if (fix_acc && s == 0) fix_acc[std::int64_t(tok) * kRank + tid] = 0ull;
 
     const uint4 gain_bits = __ldg(reinterpret_cast<const uint4*>(
         static_cast<const __nv_bfloat16*>(o.weight) + s * kWidth + elem));
@@ -247,7 +251,7 @@ template <int Tiles, bool PreFp16 = false>
 __global__ __launch_bounds__(128, 4) void hc_down_hmma_small_v100_kernel(
     const void* __restrict__ z_ptr, const std::uint8_t* __restrict__ codes,
     float* __restrict__ partials, unsigned* __restrict__ split_max, int count,
-    float* __restrict__ det_part = nullptr, unsigned* __restrict__ tickets = nullptr) {
+    unsigned long long* __restrict__ fix_acc = nullptr) {
     constexpr int kSplitK = kDownSplitSmall; // 16 -> 512 K per block -> 128 CTAs on 80 SMs
     constexpr int kBlockK = kTotal / kSplitK; // 512
     constexpr int kBK     = 128;
@@ -357,40 +361,13 @@ __global__ __launch_bounds__(128, 4) void hc_down_hmma_small_v100_kernel(
         const int rr  = e & 31;
         const float v = smem.sm[0][e] + smem.sm[1][e] + smem.sm[2][e] + smem.sm[3][e];
         if constexpr (PreFp16) {
-            if (det_part)
-                det_part[(std::int64_t(k_split) * count + tok) * kRank + row_block * 32 + rr] = v;
+            if (fix_acc)
+                atomicAdd(fix_acc + std::int64_t(tok) * kRank + row_block * 32 + rr,
+                          static_cast<unsigned long long>(__float2ll_rn(v * kHcFixScale)));
             else
                 atomicAdd(partials + std::int64_t(tok) * kRank + row_block * 32 + rr, v);
         } else {
             partials[(std::int64_t(k_split) * count + tok) * kRank + row_block * 32 + rr] = v;
-        }
-    }
-    if constexpr (PreFp16) {
-        // Deterministic reduction: the last of the K-split CTAs of this row block sums the
-        // partials in fixed split order, so every TP rank derives bit-identical HC outputs
-        // (and therefore identical MoE routing), independent of CTA scheduling.
-        if (det_part) {
-            __shared__ int s_last;
-            __threadfence();
-            __syncthreads();
-            if (tid == 0) s_last = atomicAdd(tickets + row_block, 1u) == unsigned(kSplitK - 1);
-            __syncthreads();
-            if (s_last) {
-                __threadfence();
-                for (int e = tid; e < count * 32; e += 128) {
-                    const int tok = e >> 5;
-                    const int row = row_block * 32 + (e & 31);
-                    float pv[kSplitK];
-#pragma unroll
-                    for (int k = 0; k < kSplitK; ++k)
-                        pv[k] = __ldcg(det_part + (std::int64_t(k) * count + tok) * kRank + row);
-                    float total = 0.0f;
-#pragma unroll
-                    for (int k = 0; k < kSplitK; ++k) total += pv[k];
-                    partials[std::int64_t(tok) * kRank + row] = total;
-                }
-                if (tid == 0) tickets[row_block] = 0u;
-            }
         }
     }
 }
@@ -1381,7 +1358,8 @@ __global__ __launch_bounds__(128, 6) void hc_up_hmma_fused_v100_kernel(
     const __nv_bfloat16* __restrict__ z, const std::uint8_t* __restrict__ dn_codes,
     const __nv_bfloat16* __restrict__ dn_scales, const std::uint8_t* __restrict__ up_codes,
     const __nv_bfloat16* __restrict__ up_scales, const float* __restrict__ inj_partials,
-    __nv_bfloat16* __restrict__ out_x, float* __restrict__ j_out, int count) {
+    __nv_bfloat16* __restrict__ out_x, float* __restrict__ j_out, int count,
+    const unsigned long long* __restrict__ fix_acc = nullptr) {
     constexpr int kTileN  = Tiles * 8;
     constexpr int kBK     = 128;
     constexpr int kStride = kBK + 8; // 136 halves (16B aligned, bank-conflict-free)
@@ -1420,10 +1398,23 @@ __global__ __launch_bounds__(128, 6) void hc_up_hmma_fused_v100_kernel(
         if (t < count) {
             // Issue the down sums together with the stream maxima: one L2 round trip.
             float4 fvs[4];
+            if (fix_acc) {
+                const auto* fp = reinterpret_cast<const longlong2*>(fix_acc + std::int64_t(t) * kRank + r0);
+                longlong2 q[8];
 #pragma unroll
-            for (int g = 0; g < 4; ++g)
-                fvs[g] = __ldg(reinterpret_cast<const float4*>(down_sum + std::int64_t(t) * kRank +
-                                                                r0 + g * 4));
+                for (int i = 0; i < 8; ++i) q[i] = fp[i];
+#pragma unroll
+                for (int g = 0; g < 4; ++g)
+                    fvs[g] = make_float4(__ll2float_rn(q[2 * g].x) * (1.0f / kHcFixScale),
+                                         __ll2float_rn(q[2 * g].y) * (1.0f / kHcFixScale),
+                                         __ll2float_rn(q[2 * g + 1].x) * (1.0f / kHcFixScale),
+                                         __ll2float_rn(q[2 * g + 1].y) * (1.0f / kHcFixScale));
+            } else {
+#pragma unroll
+                for (int g = 0; g < 4; ++g)
+                    fvs[g] = __ldg(reinterpret_cast<const float4*>(down_sum + std::int64_t(t) * kRank +
+                                                                    r0 + g * 4));
+            }
             const auto* sm    = stream_max + std::int64_t(t) * kStreams;
             const unsigned mx = max(max(sm[0], sm[1]), max(sm[2], sm[3]));
             const bool dn_fb  = (mx >= 0x4700u) || (mx != 0u && mx < 0x3d80u);
@@ -1596,7 +1587,7 @@ __global__ __launch_bounds__(128, 6) void hc_up_hmma_fused_v100_kernel(
                     const float dot = hc_up_fallback_dot(
                         down_sum + std::int64_t(tok) * kRank, z + std::int64_t(tok) * kTotal,
                         dn_codes, dn_scales, up_codes + std::int64_t(w_r) * kRank, usc[s],
-                        s_dn_fb[tok] != 0u);
+                        fix_acc != nullptr || s_dn_fb[tok] != 0u);
                     sum = fmaf(common::sigmoid(dot), zv[s], sum);
                 }
             } else {
@@ -1622,18 +1613,22 @@ struct FusedHmmaScratch {
     float* down_sum;
     unsigned* stream_max;
     float* inj_partials;
-    float* det_part;   // [kDownSplitSmall][m][kRank] FP32 K-split partials
-    unsigned* tickets; // per down row block
+    unsigned long long* fix_acc; // [m][kRank] fixed-point down sums (deterministic mode)
 };
 
-// Opt-in (NINFER_HC_DETERMINISTIC=1): fixed-order HC down reduction, so ranks with identical
-// inputs derive bit-identical HC outputs. Costs +0.1 ms per DFlash2 round (Pass 4B); off by default.
-bool hc_det() {
-    static const bool enabled = [] {
+// Exact fixed-point HC down reduction, so ranks with identical inputs derive bit-identical HC
+// outputs and MoE routes.
+// NINFER_HC_DETERMINISTIC=1 forces it for every mix; by default it is applied to the mixes that
+// feed a replicated-EP MoE router (NINFER_HC_DETERMINISTIC=0 or NINFER_EP_REPLICA=1 disable it).
+int hc_det_mode() {
+    static const int mode = [] {
         const char* v = std::getenv("NINFER_HC_DETERMINISTIC");
-        return v && v[0] == '1';
+        const char* r = std::getenv("NINFER_EP_REPLICA");
+        if (v && v[0] == '1') return 2;
+        if (v && v[0] == '0') return 0;
+        return (r && std::atoi(r) == 1) ? 0 : 1;
     }();
-    return enabled;
+    return mode;
 }
 
 template <class Arena>
@@ -1649,9 +1644,8 @@ FusedHmmaScratch allocate_fused_hmma(Arena& arena, int m, bool inject) {
         s.inj_partials =
             static_cast<float*>(arena.alloc(DType::FP32, {kStreams, kStreams, m}, 256).data);
     }
-    s.det_part = static_cast<float*>(
-        arena.alloc(DType::FP32, {kRank, m, kDownSplitSmall}, 256).data);
-    s.tickets = static_cast<unsigned*>(arena.alloc_bytes(kRank / 32 * sizeof(unsigned), 256).data);
+    s.fix_acc = static_cast<unsigned long long*>(
+        arena.alloc_bytes(std::size_t(m) * kRank * sizeof(unsigned long long), 256).data);
     return s;
 }
 
@@ -1687,6 +1681,7 @@ void fused_launch_v100_h2048(Weights w, hc::Operands o, Tensor& x, Tensor* j, Me
     MemoryArena arena(storage);
     const int m       = o.columns;
     const auto stream = e.stream();
+    const bool det    = hc_det_mode() == 2 || (hc_det_mode() == 1 && w.router_input);
     if (m <= kFusedGemvMaxM) {
         auto* z_norm = static_cast<__nv_bfloat16*>(
             arena.alloc_bytes(std::size_t(m) * kTotal * sizeof(__nv_bfloat16), 256).data);
@@ -1763,23 +1758,23 @@ void fused_launch_v100_h2048(Weights w, hc::Operands o, Tensor& x, Tensor* j, Me
                     hc_combine_norm_inject_fp16_v100_kernel<true, true>
                         <<<norm_grid, 256, 0, stream>>>(co, s.z_norm, s.z_fp16, s.down_sum,
                                                         s.stream_max, w_inj, s.inj_partials,
-                                                        hc_det() ? s.tickets : nullptr);
+                                                        det ? s.fix_acc : nullptr);
                 else
                     hc_combine_norm_inject_fp16_v100_kernel<true, false>
                         <<<norm_grid, 256, 0, stream>>>(co, s.z_norm, s.z_fp16, s.down_sum,
                                                         s.stream_max, nullptr, nullptr,
-                                                        hc_det() ? s.tickets : nullptr);
+                                                        det ? s.fix_acc : nullptr);
             } else {
                 if (j_out)
                     hc_combine_norm_inject_fp16_v100_kernel<false, true>
                         <<<norm_grid, 256, 0, stream>>>(co, s.z_norm, s.z_fp16, s.down_sum,
                                                         s.stream_max, w_inj, s.inj_partials,
-                                                        hc_det() ? s.tickets : nullptr);
+                                                        det ? s.fix_acc : nullptr);
                 else
                     hc_combine_norm_inject_fp16_v100_kernel<false, false>
                         <<<norm_grid, 256, 0, stream>>>(co, s.z_norm, s.z_fp16, s.down_sum,
                                                         s.stream_max, nullptr, nullptr,
-                                                        hc_det() ? s.tickets : nullptr);
+                                                        det ? s.fix_acc : nullptr);
             }
             CUDA_CHECK(cudaGetLastError());
 
@@ -1803,22 +1798,24 @@ void fused_launch_v100_h2048(Weights w, hc::Operands o, Tensor& x, Tensor* j, Me
                 hc_down_hmma_small_v100_kernel<1, true>
                     <<<dim3(kRank / 32, kDownSplitSmall), 128, 0, stream>>>(
                         s.z_fp16, dn_codes, s.down_sum, nullptr, cm,
-                        hc_det() ? s.det_part : nullptr, s.tickets);
+                        det ? s.fix_acc : nullptr);
                 CUDA_CHECK(cudaGetLastError());
                 hc_up_hmma_fused_v100_kernel<1><<<kWidth / 8, 128, 0, stream>>>(
                     s.down_sum, s.stream_max, s.z_norm, dn_codes, dn_sc, up_codes, up_sc,
-                    s.inj_partials, x_out, j_out, cm);
+                    s.inj_partials, x_out, j_out, cm,
+                    det ? s.fix_acc : nullptr);
                 CUDA_CHECK(cudaGetLastError());
             } else {
                 hc_down_hmma_small_v100_kernel<2, true>
                     <<<dim3(kRank / 32, kDownSplitSmall), 128, 0, stream>>>(
                         s.z_fp16, dn_codes, s.down_sum, nullptr, cm,
-                        hc_det() ? s.det_part : nullptr, s.tickets);
+                        det ? s.fix_acc : nullptr);
                 CUDA_CHECK(cudaGetLastError());
                 // 64 persistent CTAs (4 feature-tiles/CTA): reuses u_s 4x, measured -34% on V100!
                 hc_up_hmma_fused_v100_kernel<2><<<64, 128, 0, stream>>>(
                     s.down_sum, s.stream_max, s.z_norm, dn_codes, dn_sc, up_codes, up_sc,
-                    s.inj_partials, x_out, j_out, cm);
+                    s.inj_partials, x_out, j_out, cm,
+                    det ? s.fix_acc : nullptr);
                 CUDA_CHECK(cudaGetLastError());
             }
         }

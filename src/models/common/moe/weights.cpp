@@ -148,7 +148,8 @@ std::vector<ExpertBankSource> bind_banks(std::span<const BankDescription> banks,
 }
 
 ResidentExpertBank::ResidentExpertBank(std::span<const ResidentExpertEntry> entries,
-                                       std::uint32_t count, Device device)
+                                       std::uint32_t count, Device device,
+                                       std::span<const std::int32_t> mask_values)
     : subset_(ops::ExpertSubsetKind::MaskOnes) {
     if (entries.empty() || !count) throw std::invalid_argument("empty resident expert ownership");
     LayoutBuilder layout;
@@ -178,6 +179,16 @@ ResidentExpertBank::ResidentExpertBank(std::span<const ResidentExpertEntry> entr
         if (!e.gate_up->matrix_scales.empty()) gu[e.expert] = e.gate_up->matrix_scales[0];
         if (!e.down->matrix_scales.empty()) down[e.expert] = e.down->matrix_scales[0];
         end = std::max(end, e.down->data + e.down->geometry.bytes);
+    }
+    if (!mask_values.empty()) {
+        if (mask_values.size() != count)
+            throw std::invalid_argument("replicated expert mask differs from its logical domain");
+        for (std::uint32_t id = 0; id < count; ++id) {
+            const auto v = mask_values[id];
+            if (v == 1 ? !owned[id] : v < 2)
+                throw std::invalid_argument("replicated expert mask has an invalid entry");
+            owned[id] = v;
+        }
     }
     metadata_.copy_from_host(offsets.data(), index.bytes, index.offset);
     metadata_.copy_from_host(owned.data(), mask.bytes, mask.offset);
@@ -214,7 +225,8 @@ ResidentExpertBank::ResidentExpertBank(const WeightParent& gate_up, const Weight
 
 ResidentExpertBank::ResidentExpertBank(const WeightParent& gate_up, const WeightParent& down,
                                        std::span<const std::uint32_t> logical_ids,
-                                       std::uint32_t global_count, Device device)
+                                       std::uint32_t global_count, Device device,
+                                       std::span<const std::int32_t> mask_values)
     : ResidentExpertBank(gate_up, down) {
     if (device != gate_up.device || device != down.device || !global_count ||
         logical_ids.size() != view_.count || logical_ids.size() > global_count)
@@ -232,6 +244,17 @@ ResidentExpertBank::ResidentExpertBank(const WeightParent& gate_up, const Weight
             throw std::invalid_argument("compact expert bank has an invalid logical ID");
         indices[id] = static_cast<std::uint32_t>(slot);
         owned[id]   = 1;
+    }
+    if (!mask_values.empty()) {
+        if (mask_values.size() != global_count)
+            throw std::invalid_argument("replicated expert mask differs from its logical domain");
+        for (std::uint32_t id = 0; id < global_count; ++id) {
+            const auto v = mask_values[id];
+            // Home experts must be resident; peer values (>= 2) may or may not be resident.
+            if (v == 1 ? !owned[id] : v < 2)
+                throw std::invalid_argument("replicated expert mask has an invalid entry");
+            owned[id] = v;
+        }
     }
     metadata_ = DeviceBuffer(device, layout.finish());
     metadata_.copy_from_host(indices.data(), index.bytes, index.offset);

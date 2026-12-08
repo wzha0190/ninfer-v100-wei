@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/v100/h2048_i512_e256_k8.h"
 
 #include "ops/common/cuda/memory.cuh"
@@ -1637,7 +1638,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
     float* __restrict__ alpha, float* __restrict__ beta, ExpertSubsetKind subset,
     const int* __restrict__ mask, ExpertMatrixDeviceView gate_up_bank,
     ExpertMatrixDeviceView down_bank, TokenValidity validity, grouped::Groups groups, int tokens,
-    bool run_shared) {
+    bool run_shared, bool allow_dyn) {
     constexpr int kWarps   = 8;
     constexpr int kThreads = kWarps * 32;
     const int tid          = int(threadIdx.x);
@@ -1648,6 +1649,8 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
     if (int(blockIdx.x) == 64) {
         if (blockIdx.y != 0) return;
         __shared__ float logits[kWarps][K];
+        // Ownership encoding for replicated EP, requested before routing so its latency hides.
+        const int mval_early = (subset == ExpertSubsetKind::MaskOnes && tokens > 1) ? mask[tid] : 0;
         for (int t = warp; t < tokens; t += kWarps) {
             routing::select_experts<Shape, true>(
                 scores + std::int64_t(t) * Shape::score_rows, ids + std::int64_t(t) * K,
@@ -1658,6 +1661,71 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
 
         __shared__ int counts[E], scan[E / 32], ranks[K * kSingleBlock];
         const int assignments = K * tokens;
+
+        // Replicated EP (mask values >= 2 present): every expert is resident on its home rank h
+        // and on h - 1. All ranks see identical routes (deterministic HC), count the step's
+        // unique experts per home group and solve the same exact 3-rank split, then each rank
+        // groups only the experts it owns this step. Static masks (0/1) skip this block.
+        __shared__ unsigned char s_dyn_active[E];
+        __shared__ unsigned s_used[E / 32];
+        __shared__ int s_wcount[3][kWarps];
+        __shared__ int s_split[3];
+        __shared__ unsigned s_homes;
+        const int mval = mval_early;
+        if (tid < E / 32) s_used[tid] = 0u;
+        if (tid == 0) s_homes = 0u;
+        const bool dyn = __syncthreads_or(allow_dyn && mval >= 2) != 0;
+        if (dyn) {
+            if (mval >= 2) atomicOr(&s_homes, 1u << ((mval - 2) >> 2));
+            for (int a = tid; a < assignments; a += E) {
+                const int token = a / K;
+                const int e     = validity.contains(token) ? ids[a] : -1;
+                if (e >= 0) atomicOr(&s_used[e >> 5], 1u << (e & 31));
+            }
+            __syncthreads();
+            const int me     = __ffs(int(~s_homes & 7u)) - 1;
+            const int home   = mval == 1 ? me : (mval - 2) >> 2;
+            const bool used  = (s_used[tid >> 5] >> (tid & 31)) & 1u;
+            int ordinal      = 0;
+#pragma unroll
+            for (int h = 0; h < 3; ++h) {
+                const unsigned b = __ballot_sync(0xffffffffu, used && home == h);
+                if (home == h) ordinal = __popc(b & ((1u << lane) - 1u));
+                if (lane == 0) s_wcount[h][warp] = __popc(b);
+            }
+            __syncthreads();
+            if (used)
+                for (int w = 0; w < warp; ++w) ordinal += s_wcount[home][w];
+            if (tid == 0) {
+                int n[3];
+                for (int h = 0; h < 3; ++h) {
+                    n[h] = 0;
+                    for (int w = 0; w < kWarps; ++w) n[h] += s_wcount[h][w];
+                }
+                // Rank r runs a_r of its home experts plus the n_{r+1} - a_{r+1} home experts of
+                // rank r + 1 that it hosts as peer. Targets sum to N; rank 2 (fewer shared rows)
+                // takes the first remainder.
+                const int total = n[0] + n[1] + n[2];
+                int target[3]{total / 3, total / 3, total / 3};
+                const int order[3]{2, 0, 1};
+                for (int i = 0; i < total % 3; ++i) ++target[order[i]];
+                const int lo = max(0, max(target[0] - n[1], target[0] + target[1] - n[1] - n[2]));
+                const int hi = min(n[0], min(target[0], target[0] + target[1] - n[1]));
+                if (lo <= hi) {
+                    s_split[0] = lo;
+                    s_split[1] = lo + n[1] - target[0];
+                    s_split[2] = s_split[1] + n[2] - target[1];
+                } else {
+                    s_split[0] = n[0];
+                    s_split[1] = n[1];
+                    s_split[2] = n[2];
+                }
+            }
+            __syncthreads();
+            const int owner   = !(used && home >= 0) ? -1 : (ordinal < s_split[home] ? home : (home + 2) % 3);
+            s_dyn_active[tid] = owner == me ? 1u : 0u;
+        }
+
         counts[tid]           = 0;
         if (prod_max) {
             for (int a = tid; a < assignments; a += E) prod_max[a] = 0u;
@@ -1666,9 +1734,12 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
         for (int a = tid; a < assignments; a += E) {
             const int token  = a / K;
             const int expert = validity.contains(token) ? ids[a] : -1;
-            ranks[a]         = expert_active(subset, mask, gate_up_bank, down_bank, expert)
-                                   ? atomicAdd(counts + expert, 1)
-                                   : -1;
+            const bool active =
+                dyn ? (expert >= 0 && s_dyn_active[expert] &&
+                       nvfp4::resolve<true>(gate_up_bank, expert).codes != nullptr &&
+                       nvfp4::resolve<true>(down_bank, expert).codes != nullptr)
+                    : expert_active(subset, mask, gate_up_bank, down_bank, expert);
+            ranks[a] = active ? atomicAdd(counts + expert, 1) : -1;
         }
         __syncthreads();
         v100::publish_groups<E>(groups, counts[tid], 8, scan);
@@ -1857,6 +1928,14 @@ void run_shared(const Tensor& x, const ScaledSwiGLUTerm& term, const Storage& s,
 
 } // namespace
 
+bool ep_dynamic_balance() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NINFER_EP_DYN");
+        return !(v && v[0] == 0);
+    }();
+    return enabled;
+}
+
 bool launch_decode_control_shared(const Tensor& x, const MoeWeights& weights,
                                   const ExpertRoutes& routes, ExpertSubset subset,
                                   const Tensor& coefficient, const routing::RouteStorage& router,
@@ -1913,7 +1992,8 @@ bool launch_decode_control_shared(const Tensor& x, const MoeWeights& weights,
                 static_cast<float*>(routes.coefficients.data),
                 static_cast<float*>(coefficient.data), subset.kind,
                 static_cast<const int*>(subset.mask.data), weights.routed.bank.gate_up,
-                weights.routed.bank.down, validity, storage.experts.groups, tokens, run_shared);
+                weights.routed.bank.down, validity, storage.experts.groups, tokens, run_shared,
+                ep_dynamic_balance());
         } else {
             v100_decode_select_group_shared_down_kernel<false, SI><<<grid_b, 256, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(storage.shared_product.data), dn_op,
@@ -1922,7 +2002,8 @@ bool launch_decode_control_shared(const Tensor& x, const MoeWeights& weights,
                 static_cast<float*>(routes.coefficients.data),
                 static_cast<float*>(coefficient.data), subset.kind,
                 static_cast<const int*>(subset.mask.data), weights.routed.bank.gate_up,
-                weights.routed.bank.down, validity, storage.experts.groups, tokens, run_shared);
+                weights.routed.bank.down, validity, storage.experts.groups, tokens, run_shared,
+                ep_dynamic_balance());
         }
     };
     if (shared_i == 512)

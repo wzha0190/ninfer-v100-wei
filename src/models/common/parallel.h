@@ -15,6 +15,10 @@ struct IndexRange {
 struct ExpertPartition {
     std::vector<std::uint32_t> ids;
     IndexRange intermediate;
+    // Optional per-global-expert mask (size = expert count). Empty: resident IDs are 1, others 0.
+    // Replicated EP encodes 1 = home (static owner) and 2 + 4 * home for every other expert, so
+    // static MaskOnes paths still run each expert exactly once while decode can rebalance.
+    std::vector<std::int32_t> mask_values;
 };
 
 [[nodiscard]] IndexRange partition_range(std::uint32_t total, std::uint32_t parts,

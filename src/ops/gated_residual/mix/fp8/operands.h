@@ -14,6 +14,7 @@ struct Weights {
     const SingleProjectionWeight& down;
     const SingleProjectionWeight& up;
     const Weight* injection;
+    bool router_input = false;
 };
 
 struct Scratch {

@@ -69,7 +69,9 @@ void combine_mix(const Tensor& residual, const Tensor& block, const Tensor* prev
             if constexpr (requires { w.up.policy; }) {
                 const Weight* injection = nullptr;
                 if constexpr (requires { w.injection; }) injection = &w.injection;
-                const fp8::Weights bound{w.down, w.up, injection};
+                bool router_input = false;
+                if constexpr (requires { w.router_input; }) router_input = w.router_input;
+                const fp8::Weights bound{w.down, w.up, injection, router_input};
                 fp8::validate_mix(bound, updated, local, x, j, e, work,
                                   operand::range(updated.data, updated.bytes(), name));
                 if (auto* impl = native(w)) {

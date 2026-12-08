@@ -1,3 +1,5 @@
+#include <chrono>
+#include <cstdlib>
 #include "distributed/transport.h"
 #include "core/cpu/system.h"
 
@@ -507,7 +509,26 @@ struct Transport::Impl {
                                                          (peers[i].writes.empty() ? 0 : POLLOUT)),
                                       0};
                 }
-                const int status = ::poll(pollers.data(), pollers.size(), -1);
+                // Adaptive spin: within NINFER_CONTROL_SPIN_US (default 50 ms) of the last
+                // control traffic the I/O thread busy-polls the sockets instead of sleeping, so
+                // decode-step handoffs skip the kernel wake-up latency; when idle it blocks.
+                static const std::int64_t spin_window_ns = [] {
+                    const char* v = std::getenv("NINFER_CONTROL_SPIN_US");
+                    return std::int64_t(v ? std::atoll(v) : 50000) * 1000;
+                }();
+                static thread_local std::int64_t last_activity_ns = 0;
+                const auto now_ns = [] {
+                    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+                };
+                int status = 0;
+                if (spin_window_ns > 0) {
+                    while ((status = ::poll(pollers.data(), pollers.size(), 0)) == 0 &&
+                           now_ns() - last_activity_ns < spin_window_ns) {}
+                }
+                if (status == 0) status = ::poll(pollers.data(), pollers.size(), -1);
+                if (status > 0) last_activity_ns = now_ns();
                 if (status < 0) {
                     if (errno == EINTR) continue;
                     socket_error("control poll");

@@ -24,14 +24,14 @@ inline constexpr int volta_row_capacity(int rows) { return rows > 34816 ? 8192 :
 inline constexpr std::size_t kVoltaActivationTileBytes = 528;
 
 // Narrow-N (<= 2048 rows), T <= 8 projections with K at or above this width use the split-K
-// kernel (4 K slices) so all 80 SMs participate. Pass 4B measured K >= 1024 (GDN output
-// projections, K = 1408/1408/1280) as neutral (12.34-12.40 vs 12.36-12.43 ms/round), so
-// the default stays 4096; NINFER_SPLITK_MINK overrides it for experiments.
+// kernel (4 K slices) so all 80 SMs participate. Pass 4C lowered the default from 4096 to 1024
+// (TP-sharded GDN output projections, K = 1408/1408/1280): 12.23-12.27 vs 12.27-12.34 ms per
+// DFlash2 round on all three ranks. NINFER_SPLITK_MINK=4096 restores the Pass 4A selection.
 inline int volta_splitk_min_k() {
     static const int value = [] {
         const char* v = std::getenv("NINFER_SPLITK_MINK");
         const int parsed = v ? std::atoi(v) : 0;
-        return parsed > 0 ? parsed : 4096;
+        return parsed > 0 ? parsed : 1024;
     }();
     return value;
 }

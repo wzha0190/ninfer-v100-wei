@@ -23,6 +23,7 @@ struct ExpertSelection {
     struct Packed {
         std::size_t gate_up, down;
         std::vector<std::uint32_t> logical_ids;
+        std::vector<std::int32_t> mask_values;
     };
 
     struct Entry {
@@ -32,6 +33,7 @@ struct ExpertSelection {
 
     std::vector<Entry> entries;
     std::optional<Packed> packed;
+    std::vector<std::int32_t> mask_values; // replicated-EP ownership encoding (empty: 0/1)
 };
 
 struct CalibrationSelection {

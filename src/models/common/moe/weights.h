@@ -44,11 +44,12 @@ struct ResidentExpertEntry {
 // Owns immutable global-ID metadata; payloads are borrowed from final local weight storage.
 class ResidentExpertBank {
 public:
-    ResidentExpertBank(std::span<const ResidentExpertEntry>, std::uint32_t global_count, Device);
+    ResidentExpertBank(std::span<const ResidentExpertEntry>, std::uint32_t global_count, Device,
+                       std::span<const std::int32_t> mask_values = {});
     ResidentExpertBank(const WeightParent& gate_up, const WeightParent& down);
     ResidentExpertBank(const WeightParent& gate_up, const WeightParent& down,
                        std::span<const std::uint32_t> logical_ids, std::uint32_t global_count,
-                       Device device);
+                       Device device, std::span<const std::int32_t> mask_values = {});
 
     [[nodiscard]] const ExpertBankDeviceView& view() const { return view_; }
 
